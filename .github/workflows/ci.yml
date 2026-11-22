@@ -46,6 +46,20 @@ jobs:
           PYTHONIOENCODING: utf-8
           QT_QPA_PLATFORM: offscreen
         run: python tests/test_startup.py
+      - name: Environment and task tests
+        env:
+          PYTHONIOENCODING: utf-8
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python tests/test_env.py
+          python tests/test_tasks.py
+          python tests/test_audit_cam.py
+          python tests/test_audit_canvas.py
+          python tests/test_audit_train.py
+          python tests/test_audit_ux.py
+          python tests/test_fin1.py
+          python tests/test_fin2.py
+          python tests/test_fin3.py
       - name: ONNX decoding test (skipped without ultralytics)
         env:
           PYTHONIOENCODING: utf-8

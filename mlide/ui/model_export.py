@@ -120,12 +120,20 @@ class ModelExportDialog(QDialog):
 
     # ---- helpers
     def _guess_weights(self) -> str:
-        base = Path(self.project.export.get("out_dir", "") or ".")
-        if base.exists():
-            found = sorted(base.rglob("best.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if found:
-                return str(found[0])
-        return ""
+        out = str(self.project.export.get("out_dir", "") or "").strip()
+        if not out:                                    # пустая папка = не сканировать текущий каталог
+            return ""
+        base = Path(out)
+        try:
+            if not base.is_dir():
+                return ""
+            # ограниченная глубина вместо rglob по всему диску
+            found = [p for pat in ("weights/best.pt", "*/weights/best.pt", "*/*/weights/best.pt", "*/*/*/weights/best.pt")
+                     for p in base.glob(pat)]
+            found.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            return ""
+        return str(found[0]) if found else ""
 
     def _browse(self):
         p, _ = QFileDialog.getOpenFileName(self, "Веса модели", self.weights.text(), "Веса YOLO (*.pt)")

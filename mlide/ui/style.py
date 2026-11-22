@@ -9,7 +9,7 @@ THEMES = {
                  MUTED="#8b92a1", ACCENT="#3d6df0", ACCENT_HI="#6b93ff", CANVAS="#17191e", CHART="#1c1d21", DISABLED="#7b8294",
                  CARD="#232730", CARD_PRIMARY="#2a3a66"),
     "light": dict(BG="#ffffff", PANEL="#f1f3f7", SURFACE="#e6e9ef", SURFACE_HI="#d9dee7", BORDER="#c7cdd8", TEXT="#1c2230",
-                  MUTED="#667085", ACCENT="#2a5ee8", ACCENT_HI="#1f4fd0", CANVAS="#e4e8ee", CHART="#fafbfd", DISABLED="#7a8394",
+                  MUTED="#566072", ACCENT="#2a5ee8", ACCENT_HI="#1f4fd0", CANVAS="#e4e8ee", CHART="#fafbfd", DISABLED="#7a8394",
                   CARD="#ffffff", CARD_PRIMARY="#dce7ff"),
 }
 _current = "dark"
@@ -169,6 +169,7 @@ def apply_theme(app: QApplication, name: str = "dark"):
         QPushButton {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 7px; padding: 6px 14px; }}
         QPushButton:hover {{ background: {SURFACE_HI}; border-color: {MUTED}; }}
         QPushButton:pressed {{ background: {BORDER}; }}
+        QPushButton:focus, QToolButton:focus {{ border: 1px solid {ACCENT_HI}; }}
         QPushButton:default {{ background: {ACCENT}; border-color: {ACCENT}; color: white; }}
         QPushButton:default:hover {{ background: {ACCENT_HI}; }}
         QPushButton:disabled {{ color: {DISABLED}; background: {PANEL}; }}
@@ -182,9 +183,10 @@ def apply_theme(app: QApplication, name: str = "dark"):
         QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{ border-color: {ACCENT}; }}
         QComboBox::drop-down {{ border: none; width: 22px; }}
         QComboBox QAbstractItemView {{ background: {PANEL}; border: 1px solid {BORDER}; selection-background-color: {ACCENT}; }}
-        QCheckBox {{ spacing: 8px; }}
+        QCheckBox {{ spacing: 8px; border: 1px solid transparent; border-radius: 5px; }}
+        QCheckBox:focus {{ border: 1px solid {ACCENT_HI}; }}
         QCheckBox::indicator {{ width: 16px; height: 16px; border-radius: 4px; border: 1px solid {MUTED}; background: {BG}; }}
-        QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: url({IMG["check"]}); }}
+        QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: url("{IMG["check"]}"); }}
         QSpinBox, QDoubleSpinBox {{ padding-right: 22px; }}
         QSpinBox::up-button, QDoubleSpinBox::up-button {{ subcontrol-origin: border; subcontrol-position: top right; width: 20px;
             border-left: 1px solid {BORDER}; border-bottom: 1px solid {BORDER}; border-top-right-radius: 6px; background: {SURFACE}; }}
@@ -192,11 +194,12 @@ def apply_theme(app: QApplication, name: str = "dark"):
             border-left: 1px solid {BORDER}; border-bottom-right-radius: 6px; background: {SURFACE}; }}
         QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover, QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover
             {{ background: {SURFACE_HI}; }}
-        QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ image: url({IMG["arrow_up"]}); width: 9px; height: 7px; }}
-        QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ image: url({IMG["arrow_down"]}); width: 9px; height: 7px; }}
+        QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ image: url("{IMG["arrow_up"]}"); width: 9px; height: 7px; }}
+        QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ image: url("{IMG["arrow_down"]}"); width: 9px; height: 7px; }}
 
         /* списки */
-        QListView {{ background: {BG}; border: none; outline: none; }}
+        QListView, QTreeView, QTableView {{ background: {BG}; border: 1px solid transparent; outline: none; }}
+        QListView:focus, QTreeView:focus, QTableView:focus {{ border: 1px solid {ACCENT}; }}
         QListView::item {{ padding: 5px 8px; border-radius: 6px; margin: 1px 4px; }}
         QListView::item:hover {{ background: {SURFACE}; }}
         QListView::item:selected {{ background: {ACCENT}; color: white; }}

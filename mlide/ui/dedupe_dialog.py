@@ -27,8 +27,11 @@ class _Worker(QThread):
 
     def run(self):
         try:
-            g = dedupe.find_near_duplicates(self.paths_, self.thr, lambda d, t: (self.progress.emit(d, t), not self._cancel)[1])
+            g = dedupe.find_near_duplicates(self.paths_, self.thr, lambda d, t: (self.progress.emit(d, t), not self._cancel)[1],
+                                            raise_on_cancel=True)
             self.done.emit(g)
+        except dedupe.Cancelled:
+            self.failed.emit("Поиск отменён")
         except Exception as e:  # noqa
             self.failed.emit(str(e))
 
@@ -87,7 +90,10 @@ class DedupeDialog(QDialog):
         add_tips(self, {self.thr: "Насколько картинки могут отличаться, чтобы считаться похожими. Больше значение - больше групп, но и больше случайных совпадений."})
 
     def _entry(self, path):
-        return next((e for e in self.project.images if e.path == path), None)
+        m = getattr(self, "_emap", None)
+        if m is None or len(m) != len(self.project.images):          # словарь путь -> кадр вместо линейного поиска (было O(n^2))
+            m = self._emap = {e.path: e for e in self.project.images}
+        return m.get(path)
 
     def _run(self):
         if len(self.project.images) < 2:
@@ -103,6 +109,7 @@ class DedupeDialog(QDialog):
 
     def _done(self, groups):
         self.groups = groups
+        self._emap = None
         self.go.setEnabled(True)
         self.bar.setVisible(False)
         self.tree.clear()
@@ -111,7 +118,7 @@ class DedupeDialog(QDialog):
             top = QTreeWidgetItem([f"Группа {i} - {len(g)} шт.", ""])
             for p in g:
                 e = self._entry(p)
-                n = len([a for a in e.anns if not a.suggested]) if e else 0
+                n = (len([a for a in e.anns if not a.suggested]) + (1 if e.tag is not None else 0)) if e else 0
                 child = QTreeWidgetItem([Path(p).name, str(n)])
                 child.setData(0, Qt.UserRole, p)
                 top.addChild(child)
@@ -123,7 +130,7 @@ class DedupeDialog(QDialog):
 
     def _open(self, item, _c):
         p = item.data(0, Qt.UserRole)
-        for i, e in enumerate(self.project.images):
+        for i, e in enumerate(self.project.images):          # одиночный поиск при двойном щелчке: линейный проход допустим
             if e.path == p:
                 self.goto.emit(i)
                 break
@@ -134,13 +141,16 @@ class DedupeDialog(QDialog):
             ents = [self._entry(p) for p in g if self._entry(p)]
             if not ents:
                 continue
-            best = max(ents, key=lambda e: len([a for a in e.anns if not a.suggested]))
+            best = max(ents, key=lambda e: len([a for a in e.anns if not a.suggested]) + (1 if e.tag is not None else 0))
             drop |= {e.path for e in ents if e is not best}
         if not drop:
             return
         if QMessageBox.question(self, "Удаление копий", f"Убрать из проекта лишние изображения ({len(drop)}) вместе с их разметкой?\n"
-                                "Сами файлы на диске останутся.") != QMessageBox.Yes:
+                                "Сами файлы на диске останутся.\n\n"
+                                "Внимание: группы строятся цепочкой (A похож на B, B на C - все трое в одной группе, даже если A и C заметно "
+                                "различаются). Просмотрите крупные группы: при высокой строгости могут быть склеены разные кадры.") != QMessageBox.Yes:
             return
+        self._emap = None
         self.project.images = [e for e in self.project.images if e.path not in drop]
         self.project.dirty = True
         self.changed = True

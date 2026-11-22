@@ -282,7 +282,12 @@ def analyze(project):
 
     # --- object size
     imgsz = 640
-    if small_frac > 0.5 or med < 20:
+    is_cls = not sides and any(e.tag is not None for e in lab)       # classification: no objects, the class belongs to the whole image
+    if is_cls:
+        imgsz = 224
+        adv.append(Advice("info", "Classification: input size 224", "-cls models train on 224x224 images (the whole image is one "
+                          "example); go larger only for fine details. Object size and background are not analysed here."))
+    elif small_frac > 0.5 or med < 20:
         imgsz = 1280 if med < 10 else 960
         adv.append(Advice("warn", "Many small objects",
                           f"The median object is ≈ {med:.0f} px at imgsz 640 ({100 * small_frac:.0f}% are smaller than 16 px). "
@@ -321,7 +326,10 @@ def analyze(project):
         adv.append(Advice("info", "No image is marked as reviewed",
                           "Use R to mark the ones you have looked at. In the export you can keep only reviewed ones."))
     unl = len(project.images) - n
-    if unl:
+    if unl and is_cls:
+        adv.append(Advice("info", f"There are images without a class ({unl})", "In classification every image needs a class - "
+                          "images without one are not exported."))
+    elif unl:
         adv.append(Advice("info", f"There are unlabeled images ({unl})",
                           "If they definitely contain no objects - you can add them as background (an export option, up to ~10% of the dataset). "
                           "If there are objects - label them, otherwise the model will learn to ignore them."))
@@ -344,7 +352,8 @@ def analyze(project):
         "train_pct": 80 if n < 300 else 70, "val_pct": 20, "test_pct": 0 if n < 300 else 10,
         "online_aug": True,
         # on small data we fine-tune gently: freeze the backbone and use a small step
-        "freeze": 10 if n < 300 else 0, "lr0": 0.001 if n < 300 else 0.0, "patience": 30 if n < 300 else 100,
+        "freeze": 10 if (n < 300 and not is_cls) else 0, "lr0": 0.001 if (n < 300 and not is_cls) else 0.0,
+        "patience": 30 if n < 300 else 100,
     }
     # display-only English alias of the preset name
     preset_en = {"Сильная": "Strong", "Средняя (по умолчанию YOLO)": "Medium (YOLO default)",
@@ -369,7 +378,7 @@ def _col(row, *keys):
 
 def parse_rows(rows):
     """rows: list[dict] from results.csv -> dict of series."""
-    S = {k: [] for k in ("epoch", "tbox", "tcls", "vbox", "vcls", "p", "r", "map50", "map", "acc")}
+    S = {k: [] for k in ("epoch", "tbox", "tcls", "vbox", "vcls", "p", "r", "map50", "map", "acc", "b_map50", "b_map")}
     for r in rows:
         ep = _col(r, "epoch")
         if ep is None:
@@ -379,10 +388,13 @@ def parse_rows(rows):
         S["tcls"].append(_col(r, "train/cls_loss"))
         S["vbox"].append(_col(r, "val/box_loss", "val/loss"))
         S["vcls"].append(_col(r, "val/cls_loss"))
-        S["p"].append(_col(r, "metrics/precision(B)", "metrics/precision(M)"))
-        S["r"].append(_col(r, "metrics/recall(B)", "metrics/recall(M)"))
-        S["map50"].append(_col(r, "metrics/mAP50(B)", "metrics/mAP50(M)"))
-        S["map"].append(_col(r, "metrics/mAP50-95(B)", "metrics/mAP50-95(M)"))
+        # segmentation: mask quality (M) is the main metric; pose: keypoint quality (P); boxes (B) stay a separate series
+        S["p"].append(_col(r, "metrics/precision(M)", "metrics/precision(P)", "metrics/precision(B)"))
+        S["r"].append(_col(r, "metrics/recall(M)", "metrics/recall(P)", "metrics/recall(B)"))
+        S["map50"].append(_col(r, "metrics/mAP50(M)", "metrics/mAP50(P)", "metrics/mAP50(B)"))
+        S["map"].append(_col(r, "metrics/mAP50-95(M)", "metrics/mAP50-95(P)", "metrics/mAP50-95(B)"))
+        S["b_map50"].append(_col(r, "metrics/mAP50(B)"))
+        S["b_map"].append(_col(r, "metrics/mAP50-95(B)"))
         S["acc"].append(_col(r, "metrics/accuracy_top1"))
     return S
 

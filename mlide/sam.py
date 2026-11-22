@@ -155,8 +155,60 @@ class SamModel:
         return mask, float(ious[0][best])
 
 
+def _make_worker_class():
+    from PySide6.QtCore import QThread, Signal
+
+    class SamWorker(QThread):
+        """Кодирование картинки + предсказание вне потока интерфейса. Результат: done(dict) или failed(str)."""
+        done = Signal(object)
+        failed = Signal(str)
+
+        def __init__(self, model, path, img, pts, parent=None):
+            super().__init__(parent)
+            self.model, self.path, self.img, self.pts = model, path, img, list(pts)
+
+        def run(self):
+            try:
+                from . import imgio
+                model = self.model if self.model is not None else SamModel()
+                img = self.img if self.img is not None else imgio.imread(self.path)
+                key = image_key(self.path)
+                model.set_image(img, key=key)                  # кэш эмбеддинга по ключу сохраняется
+                mask, iou = model.predict(self.pts)
+                self.done.emit({"model": model, "img": img, "key": key, "mask": mask, "iou": iou,
+                                "path": self.path, "pts": self.pts})
+            except Exception as ex:  # noqa
+                self.failed.emit(f"{type(ex).__name__}: {ex}")
+
+    return SamWorker
+
+
+_WORKER_CLS = None
+
+
+def SamWorker(*a, **kw):
+    """Фабрика потока (PySide импортируется лениво, чтобы модуль работал без GUI)."""
+    global _WORKER_CLS
+    if _WORKER_CLS is None:
+        _WORKER_CLS = _make_worker_class()
+    return _WORKER_CLS(*a, **kw)
+
+
+def image_key(path):
+    """Ключ кэша эмбеддинга: путь + размер + время изменения (файл могли перезаписать под тем же именем)."""
+    try:
+        st = Path(path).stat()
+        return (str(path), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return (str(path), 0, 0)
+
+
 def mask_to_polygon(mask, epsilon: float = 0.003, min_area_frac: float = 0.0005):
-    """Маска -> полигон [[x,y],...] (самый большой контур, упрощённый). None, если пусто."""
+    """Маска -> полигон [[x,y],...] (самый большой контур, упрощённый). None, если пусто.
+
+    Берётся только самый большой контур: остальные части составного объекта отбрасываются
+    (вызывающий код ожидает один полигон на объект). Координаты сдвинуты на +0.5 px
+    (OpenCV отдаёт центры крайних пикселей), чтобы совпадать с mask_to_box."""
     cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not cnts:
         return None
@@ -166,7 +218,28 @@ def mask_to_polygon(mask, epsilon: float = 0.003, min_area_frac: float = 0.0005)
     c = cv2.approxPolyDP(c, epsilon * cv2.arcLength(c, True), True)
     if len(c) < 3:
         return None
-    return [[float(p[0][0]), float(p[0][1])] for p in c]
+    return [[float(p[0][0]) + 0.5, float(p[0][1]) + 0.5] for p in c]     # центр пикселя -> координата на сетке; согласовано с mask_to_box (x+1)
+
+
+def mask_to_polygons(mask, epsilon: float = 0.003, min_area_frac: float = 0.0005,
+                     rel_area: float = 0.15, max_parts: int = 5):
+    """Маска -> список полигонов: самый большой контур первым, затем другие части объекта,
+    площадь которых >= rel_area от самой большой (не более max_parts всего). [] если пусто."""
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return []
+    cnts = sorted(cnts, key=cv2.contourArea, reverse=True)
+    big = cv2.contourArea(cnts[0])
+    if big < min_area_frac * mask.shape[0] * mask.shape[1]:
+        return []
+    out = []
+    for c in cnts[:max_parts]:
+        if cv2.contourArea(c) < max(big * rel_area, 1.0):
+            break
+        c = cv2.approxPolyDP(c, epsilon * cv2.arcLength(c, True), True)
+        if len(c) >= 3:
+            out.append([[float(p[0][0]) + 0.5, float(p[0][1]) + 0.5] for p in c])
+    return out
 
 
 def mask_to_box(mask):

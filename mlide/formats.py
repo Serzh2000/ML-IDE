@@ -37,13 +37,34 @@ _ULTRA_BOXED = ("ultra_det", "ultra_seg", "ultra_obb", "ultra_pose")     # image
 MODEL_FAMILIES = {
     # детекция, сегментация, повёрнутые рамки, ключевые точки, классификация
     "YOLO26": ("yolo26{s}", "yolo26{s}-seg", "yolo26{s}-obb", "yolo26{s}-pose", "yolo26{s}-cls"),
-    "YOLO12": ("yolo12{s}", "yolo12{s}-seg", "yolo12{s}-obb", None, None),
+    "YOLO12": ("yolo12{s}", None, None, None, None),            # официальных весов под другие задачи нет
     "YOLO11": ("yolo11{s}", "yolo11{s}-seg", "yolo11{s}-obb", "yolo11{s}-pose", "yolo11{s}-cls"),
     "YOLOv10": ("yolov10{s}", None, None, None, None),
-    "YOLOv9": ("yolov9{s}", "yolov9{s}-seg", None, None, None),
+    "YOLOv9": ("yolov9{s}", None, None, None, None),            # веса есть не для всех размеров (t/s/m/c/e)
     "YOLOv8": ("yolov8{s}", "yolov8{s}-seg", "yolov8{s}-obb", "yolov8{s}-pose", "yolov8{s}-cls"),
-    "YOLOv5 (u)": ("yolov5{s}u", "yolov5{s}-seg", None, None, "yolov5{s}-cls"),
+    "YOLOv5 (u)": ("yolov5{s}u", None, None, None, None),
 }
+
+# допустимые размеры моделей по семействам (по умолчанию n,s,m,l,x)
+FAMILY_SIZES = {
+    "YOLOv9": ("t", "s", "m", "c", "e"),
+    "YOLOv10": ("n", "s", "m", "b", "l", "x"),
+}
+DEFAULT_SIZES = ("n", "s", "m", "l", "x")
+_SIZE_MAP = {"n": "t", "l": "c", "x": "e", "b": "m", "t": "n", "c": "l", "e": "x"}
+
+
+def valid_sizes(family: str) -> tuple:
+    return FAMILY_SIZES.get(family, DEFAULT_SIZES)
+
+
+def map_size(family: str, size: str) -> str:
+    """Closest valid size of the family (YOLOv9: n->t, l->c, x->e ...)."""
+    ok = valid_sizes(family)
+    if size in ok:
+        return size
+    alt = _SIZE_MAP.get(size, "")
+    return alt if alt in ok else ok[0]
 
 
 @dataclass
@@ -224,6 +245,9 @@ def _split(items, o: ExportOptions, progress=None):
         from .dedupe import build_groups, split_groups
         groups = build_groups([e.path for e in items], use_hash=o.group_hash, use_names=o.group_names,
                               progress=(lambda d, t: progress(d, t, "поиск похожих кадров")) if progress else None)
+        if getattr(groups, "cancelled", False):
+            o._warn = ("Поиск похожих кадров прерван: часть кадров могла попасть и в обучающую, и в проверочную выборку. "
+                       "Метрики могут быть завышены.")
         res = split_groups(items, lambda e: groups[e.path], {"train": o.train, "val": o.val, "test": o.test}, o.seed)
         res = {k: v for k, v in res.items() if v}
         if not (o.val > 0 and len(items) >= 2 and not res.get("val")):
@@ -247,15 +271,30 @@ def _split(items, o: ExportOptions, progress=None):
     return {k: v for k, v in splits.items() if v}
 
 
-def _split_stratified(items, o: ExportOptions, key):
+def _split_stratified(items, o: ExportOptions, key, progress=None):
     """Классификация: каждая часть выборки получает свою долю КАЖДОГО класса (иначе класс может целиком попасть в train)."""
     by: dict = {}
     for it in items:
         by.setdefault(key(it), []).append(it)
     res = {"train": [], "val": [], "test": []}
     tot = max(1e-9, o.train + o.val + o.test)
+    groups = None
+    if getattr(o, "group_split", False) and len(items) > 1:
+        from .dedupe import build_groups
+        groups = build_groups([e.path for e in items], use_hash=o.group_hash, use_names=o.group_names,
+                              progress=(lambda d, t: progress(d, t, "поиск похожих кадров")) if progress else None)
+        if getattr(groups, "cancelled", False):
+            o._warn = ("Поиск похожих кадров прерван: часть кадров могла попасть и в обучающую, и в проверочную выборку. "
+                       "Метрики могут быть завышены.")
     for k in sorted(by, key=str):
         grp = by[k]
+        if groups is not None and len(grp) > 1:                  # похожие кадры одного класса - в одну часть выборки
+            from .dedupe import split_groups
+            part = split_groups(grp, lambda e: groups[e.path], {"train": o.train, "val": o.val, "test": o.test}, o.seed)
+            if len(part) > 1 or o.val <= 0:
+                for name in ("train", "val", "test"):
+                    res[name] += part.get(name, [])
+                continue
         random.Random(f"{o.seed}-{k}").shuffle(grp)
         n = len(grp)
         n_val = int(round(n * o.val / tot))
@@ -279,6 +318,28 @@ def _unique(name, used):
         i += 1
     used.add(cand.lower())
     return cand + ext
+
+
+_TRANSLIT = dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+                     ["a", "b", "v", "g", "d", "e", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r", "s", "t", "u", "f", "h",
+                      "ts", "ch", "sh", "sch", "", "y", "", "e", "yu", "ya"]))
+
+
+def _ascii_name(name: str) -> str:
+    """Darknet читает пути построчно и плохо переносит не-ASCII и пробелы: кириллица транслитерируется, остальное -> '_'."""
+    out = []
+    for c in str(name):
+        lo = c.lower()
+        if lo in _TRANSLIT:
+            t = _TRANSLIT[lo]
+            out.append(t.capitalize() if c != lo else t)
+        elif c.isascii() and (c.isalnum() or c in "._-"):
+            out.append(c)
+        else:
+            out.append("_")
+    s = "".join(out).strip(". ")
+    p = Path(s)
+    return (p.stem.strip("._") or "img") + p.suffix.lower() if p.suffix else (s or "img")
 
 
 def _safe_dir(name: str) -> str:
@@ -340,6 +401,11 @@ def export_dataset(project: Project, o: ExportOptions, progress=lambda i, n, m: 
     real = Path(o.out_dir)
     real.mkdir(parents=True, exist_ok=True)
     _check_previous(project, real, o.fmt)
+    fixed, bad = project.refresh_sizes()
+    if bad:
+        raise ValueError("Размер этих файлов изменился после разметки, и пропорции другие (картинку заменили или обрезали), "
+                         "метки не совпадут с кадром: " + ", ".join(Path(p).name for p in bad[:5]) +
+                         (f" и ещё {len(bad) - 5}" if len(bad) > 5 else "") + ". Откройте их и перенесите разметку заново.")
     longest = max([len(e.name) for e in project.images] or [20]) + 12
     if len(str(real.resolve())) + 16 + longest > 250 and not _long_paths_enabled():
         raise ValueError("Путь к папке экспорта слишком длинный для Windows (больше 260 знаков вместе с именами файлов). "
@@ -350,7 +416,7 @@ def export_dataset(project: Project, o: ExportOptions, progress=lambda i, n, m: 
     o2 = dataclasses.replace(o, out_dir=str(tmp))
     try:
         report = _export_core(project, o2, progress)
-        o._warn = getattr(o2, "_warn", "")
+        o._warn = getattr(o2, "_warn", "") or (f"Размер {fixed} файлов изменился после разметки: разметка пересчитана." if fixed else "")
         _remove_previous(real, o.fmt)
         for item in sorted(tmp.iterdir()):
             dest = real / item.name
@@ -393,7 +459,7 @@ def _export_core(project: Project, o: ExportOptions, progress=lambda i, n, m: Tr
                          "Нечего экспортировать: ни одному изображению не присвоен класс (инструмент «Класс кадра»).")
 
     _clean_previous(project, out, o.fmt)
-    splits = _split_stratified(entries, o, lambda e: e.tag) if o.fmt == "ultra_cls" else _split(entries, o, progress)
+    splits = _split_stratified(entries, o, lambda e: e.tag, progress) if o.fmt == "ultra_cls" else _split(entries, o, progress)
     total = sum(len(v) for v in splits.values())
     done = 0
     rng = np.random.default_rng(o.seed)
@@ -406,7 +472,7 @@ def _export_core(project: Project, o: ExportOptions, progress=lambda i, n, m: Tr
             c["skeleton"] = [[a + 1, b + 1] for a, b in project.skeleton]
         return c
 
-    coco = {s: {"images": [], "annotations": [], "categories": [_cat(i, n) for i, n in enumerate(names)]} for s in splits}
+    coco = {s: {"images": [], "annotations": [], "categories": [_cat(i + 1, n) for i, n in enumerate(names)]} for s in splits}
     coco_ann_id = 1
     darknet_lists = {s: [] for s in splits}
 
@@ -425,6 +491,8 @@ def _export_core(project: Project, o: ExportOptions, progress=lambda i, n, m: Tr
             return out / "JPEGImages", out / "Annotations"
         raise ValueError(o.fmt)
 
+    bad_files: list = []
+
     def emit(split, entry, img_name, anns_triplets, image_src=None, image_arr=None, w=None, h=None):
         nonlocal coco_ann_id
         idir, ldir = dirs(split)
@@ -433,10 +501,16 @@ def _export_core(project: Project, o: ExportOptions, progress=lambda i, n, m: Tr
         idir.mkdir(parents=True, exist_ok=True)
         if ldir:
             ldir.mkdir(parents=True, exist_ok=True)
-        if image_arr is not None:
-            imgio.imwrite(idir / img_name, image_arr)
-        else:
-            _copy_image(image_src, idir / img_name)
+        try:
+            if image_arr is not None:
+                imgio.imwrite(idir / img_name, image_arr)
+            else:
+                _copy_image(image_src, idir / img_name)
+        except (OSError, ValueError, cv2.error) as ex:
+            bad_files.append(Path(image_src or img_name).name)
+            o._warn = (getattr(o, "_warn", "") or "") + (" " if getattr(o, "_warn", "") else "") + \
+                f"Пропущены повреждённые файлы ({len(bad_files)}), например: {bad_files[0]}."
+            return
         anns = [Annotation(t[0], t[1], [list(p) for p in t[2]], kps=([list(k) for k in t[3]] if len(t) > 3 and t[3] is not None else None))
                 for t in anns_triplets]
         stem = Path(img_name).stem
@@ -459,7 +533,7 @@ def _export_core(project: Project, o: ExportOptions, progress=lambda i, n, m: Tr
                 poly = [[min(max(float(x), 0), w), min(max(float(y), 0), h)] for x, y in a.polygon()]
                 area = (x2 - x1) * (y2 - y1) if a.kind == "box" else cv2.contourArea(np.float32(poly))
                 rec = {
-                    "id": coco_ann_id, "image_id": iid, "category_id": a.cls,
+                    "id": coco_ann_id, "image_id": iid, "category_id": a.cls + 1,
                     "bbox": [round(x1, 2), round(y1, 2), round(x2 - x1, 2), round(y2 - y1, 2)],
                     "area": round(float(area), 2), "iscrowd": 0,
                     "segmentation": [[round(v, 2) for p in poly for v in p]]}
@@ -499,7 +573,14 @@ def _export_core(project: Project, o: ExportOptions, progress=lambda i, n, m: Tr
             if o.fmt == "ultra_cls":
                 anns = []
             names_used = used.setdefault(str(dirs(split)[0] / (cdirs[e.tag] if o.fmt == "ultra_cls" else "")), set())
-            name = _unique(e.name, names_used)
+            if o.fmt == "darknet" and _ascii_name(e.name) != e.name:
+                name = _unique(_ascii_name(e.name), names_used)
+                if not getattr(o, "_dk_note", False):
+                    o._dk_note = True
+                    o._warn = (getattr(o, "_warn", "") or "") + (" " if getattr(o, "_warn", "") else "") + \
+                        "Darknet: имена файлов с не-ASCII символами и пробелами переименованы (кириллица транслитерирована)."
+            else:
+                name = _unique(e.name, names_used)
             emit(split, e, name, anns, image_src=e.path, w=e.w, h=e.h)
             if o.bake_aug and split == "train" and o.aug.copies > 0 and (anns or o.fmt == "ultra_cls"):
                 img = imgio.imread(e.path)
@@ -517,7 +598,8 @@ def _export_core(project: Project, o: ExportOptions, progress=lambda i, n, m: Tr
         for s in splits:                     # у каждой части выборки есть папки всех классов (одинаковая нумерация классов)
             for d_ in cdirs:
                 (out / s / d_).mkdir(parents=True, exist_ok=True)
-        (out / "classes.txt").write_text("\n".join(names) + "\n", encoding="utf-8", newline="\n")
+        order = sorted(range(len(names)), key=lambda i: cdirs[i])      # Ultralytics нумерует классы по алфавиту папок
+        (out / "classes.txt").write_text("\n".join(names[i] for i in order) + "\n", encoding="utf-8", newline="\n")
     elif o.fmt in ("ultra_det", "ultra_seg", "ultra_obb", "ultra_pose", "yolov7"):
         # no absolute "path": it is resolved relative to data.yaml, so the folder can be moved / uploaded
         cfg = {}
@@ -566,11 +648,17 @@ def write_train_script(out: Path, o: ExportOptions):
     idx = {"detect": 0, "segment": 1, "obb": 2, "pose": 3, "classify": 4}[task]
     tmpl = MODEL_FAMILIES.get(o.family, MODEL_FAMILIES["YOLO11"])[idx]
     if tmpl is None:
-        tmpl = MODEL_FAMILIES[o.family][0]
-        note = f"# NOTE: {o.family} has no official '{task}' weights - falling back to detection weights (YOLO11 recommended).\n"
+        tmpl = MODEL_FAMILIES["YOLO11"][idx]         # веса YOLO11 той же задачи, а не детекции
+        note = f"# NOTE: {o.family} has no official '{task}' weights - using YOLO11 '{task}' weights instead.\n"
     else:
         note = ""
-    weights = tmpl.format(s=o.size) + ".pt"
+    if tmpl is MODEL_FAMILIES["YOLO11"][idx] and o.family != "YOLO11":
+        size = map_size("YOLO11", o.size)            # fallback to YOLO11 weights: its sizes apply
+    else:
+        size = map_size(o.family, o.size)
+    if size != o.size:
+        note += f"# NOTE: model size '{o.size}' does not exist for this family - using '{size}' instead.\n"
+    weights = tmpl.format(s=size) + ".pt"
     data_arg = 'str(HERE)' if task == "classify" else 'str(HERE / "data.yaml")'
     imgsz = 224 if (task == "classify" and o.imgsz == 640) else o.imgsz
     hyp = o.aug.ultralytics_hyp()
@@ -605,8 +693,16 @@ def main():
         # {aug_note}
 {hyp_lines}
     )
-    model.val()
-    model.export(format="onnx")   # ONNX can be loaded back into ML IDE (Tools > Auto-annotate)
+    # To resume an interrupted run:  model = YOLO("runs/<name>/weights/last.pt"); model.train(resume=True)
+    # Training is done and saved at this point: a failure below must not turn into a failed run.
+    try:
+        model.val()
+    except Exception as e:  # noqa
+        print("[ML IDE] validation failed:", e)
+    try:
+        model.export(format="onnx")   # ONNX can be loaded back into ML IDE (Tools > Auto-annotate)
+    except Exception as e:  # noqa
+        print("[ML IDE] export failed:", e)
 
 
 if __name__ == "__main__":      # required on Windows: data-loader workers re-import this file

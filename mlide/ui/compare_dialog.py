@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QLabel, QLineE
                                QTableWidgetItem, QTextBrowser, QVBoxLayout)
 
 from .. import knowledge as K
+from . import style
 from .learn import LineChart, cards_html
 
 COLORS = ["#4da3ff", "#ff9f43", "#2ecc71", "#fd79a8", "#a29bfe", "#feca57", "#00d2d3", "#ff6b6b"]
@@ -35,7 +36,14 @@ class RunInfo:
 
 def scan_runs(folder: Path) -> list[RunInfo]:
     runs = []
-    for csvp in sorted(folder.rglob("results.csv"), key=lambda p: p.stat().st_mtime):
+    found = []
+    try:                       # ограниченная глубина: полный rglob по большому диску подвешивает окно
+        for pat in ("results.csv", "*/results.csv", "*/*/results.csv", "*/*/*/results.csv"):
+            found += list(folder.glob(pat))
+        found.sort(key=lambda p: p.stat().st_mtime)
+    except OSError:
+        found = []
+    for csvp in found:
         try:
             with open(csvp, encoding="utf-8", newline="") as f:
                 S = K.parse_rows(list(csv.DictReader(f)))
@@ -48,7 +56,7 @@ def scan_runs(folder: Path) -> list[RunInfo]:
             args = yaml.safe_load((csvp.parent / "args.yaml").read_text(encoding="utf-8")) or {}
         except Exception:
             pass
-        fit = [0.1 * (S["map50"][i] or 0) + 0.9 * (S["map"][i] or 0) for i in range(len(S["epoch"]))]
+        fit = K.fitness(S)
         bi = max(range(len(fit)), key=lambda i: fit[i])
         size = 0.0
         for n in ("best.onnx", "best.pt"):
@@ -140,29 +148,46 @@ class CompareDialog(QDialog):
     def _selection(self):
         rows = sorted({i.row() for i in self.table.selectedItems()})
         sel = [self.runs[r] for r in rows if r < len(self.runs)]
-        series = [(f"r{k}", Path(r.name).name if r.name.endswith("train") else r.name.split("/", 1)[-1], COLORS[k % len(COLORS)])
+        series = [(f"r{k}", Path(r.name).name if r.name.endswith("train") else r.name.split("/", 1)[-1], style.chart_color(COLORS[k % len(COLORS)]))
                   for k, r in enumerate(sel)]
-        new = LineChart("mAP50 по эпохам - чем выше, тем лучше", "", series)
+        cls_mode = bool(sel) and all(not any(v is not None for v in r.S.get("map50", [])) for r in sel)
+        new = LineChart("Точность top-1 по эпохам - чем выше, тем лучше" if cls_mode else "mAP50 по эпохам - чем выше, тем лучше", "", series)
         longest = max((r.S["epoch"] for r in sel), key=len, default=[])
-        new.set_data(longest, {f"r{k}": r.S["map50"] for k, r in enumerate(sel)})
+        new.set_data(longest, {f"r{k}": r.S["acc" if cls_mode else "map50"] for k, r in enumerate(sel)})
         self.chart_box.replaceWidget(self.chart, new)
         self.chart.deleteLater()
         self.chart = new
         self.verdict.setHtml(cards_html(self._verdict(sel)))
+
+    @staticmethod
+    def _f3(v):
+        return "-" if v is None else f"{v:.3f}"
 
     def _verdict(self, sel):
         if not sel:
             return [("info", "Выберите запуски", "Кликните по строкам таблицы.")]
         if len(sel) == 1:
             r = sel[0]
-            return [("info", "Один запуск", f"Лучшая эпоха {int(r.val('epoch'))}: mAP50 = {r.val('map50'):.3f}, mAP50-95 = {r.val('map'):.3f}.")]
-        by = sorted(sel, key=lambda r: -(r.val("map") or 0))
+            def f3(v):
+                return "-" if v is None else f"{v:.3f}"
+            ep = r.val("epoch")
+            ep_txt = f"Лучшая эпоха {int(ep)}" if ep is not None else "Лучшая эпоха"
+            if r.val("map50") is None and r.val("map") is None:          # классификация: нет mAP, есть точность
+                return [("info", "Один запуск", f"{ep_txt}: точность top-1 = {f3(r.val('acc'))}.")]
+            return [("info", "Один запуск", f"{ep_txt}: mAP50 = {f3(r.val('map50'))}, mAP50-95 = {f3(r.val('map'))}.")]
+        cls_mode = all(r.val("map") is None and r.val("map50") is None for r in sel) and any(r.val("acc") is not None for r in sel)
+        key = "acc" if cls_mode else "map"
+        by = sorted(sel, key=lambda r: -(r.val(key) or 0))
         best, second = by[0], by[1]
         d50 = (best.val("map50") or 0) - (second.val("map50") or 0)
-        d95 = (best.val("map") or 0) - (second.val("map") or 0)
-        out = [("ok", f"Лучший: {best.name}",
-                f"mAP50-95 = {best.val('map'):.3f}, mAP50 = {best.val('map50'):.3f}. Отрыв от следующего: "
-                f"{d95:+.3f} по mAP50-95, {d50:+.3f} по mAP50.")]
+        d95 = (best.val(key) or 0) - (second.val(key) or 0)
+        if cls_mode:
+            out = [("ok", f"Лучший: {best.name}",
+                    f"Точность top-1 = {self._f3(best.val('acc'))}. Отрыв от следующего: {d95:+.3f}.")]
+        else:
+            out = [("ok", f"Лучший: {best.name}",
+                    f"mAP50-95 = {self._f3(best.val('map'))}, mAP50 = {self._f3(best.val('map50'))}. Отрыв от следующего: "
+                    f"{d95:+.3f} по mAP50-95, {d50:+.3f} по mAP50.")]
         if abs(d95) < 0.02:
             out.append(("warn", "Разница в пределах шума",
                         "Меньше 0.02: на небольшой проверочной выборке такой разброс случаен. Не делайте выводов, пока нет "
@@ -178,7 +203,7 @@ class CompareDialog(QDialog):
         sizes = [r for r in sel if r.size_mb]
         if len(sizes) >= 2:
             small = min(sizes, key=lambda r: r.size_mb)
-            if small is not best and (best.val("map") or 0) - (small.val("map") or 0) < 0.03:
+            if small is not best and (best.val(key) or 0) - (small.val(key) or 0) < 0.03:
                 out.append(("info", "Компромисс размера и качества",
                             f"{small.name} (файл меньше ×{best.size_mb / max(small.size_mb, 0.1):.1f}) почти не уступает по качеству - "
                             "для слабого устройства, возможно, лучший выбор."))

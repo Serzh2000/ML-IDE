@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("MLIDE_SETTINGS_FILE", os.path.join(__import__("tempfile").gettempdir(), "mlide_test_settings.ini"))
+os.environ.setdefault("MLIDE_SETTINGS_FILE", os.path.join(__import__("tempfile").mkdtemp(prefix="mlide_set_"), "s.ini"))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mlide import updates

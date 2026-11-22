@@ -20,13 +20,10 @@ def log_dir() -> Path:
     pr = paths.portable_root()
     if pr is not None:
         return pr / "logs"
-    try:
-        from PySide6.QtCore import QStandardPaths
-        base = QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation)
-        if base:
-            return Path(base) / "ML IDE" / "logs"
-    except Exception:  # noqa
-        pass
+    import os
+    base = os.environ.get("LOCALAPPDATA")                  # без QStandardPaths: он даёт разные пути до и после создания QApplication
+    if base:
+        return Path(base) / "ML IDE" / "logs"
     return Path.home() / "ML IDE" / "logs"
 
 

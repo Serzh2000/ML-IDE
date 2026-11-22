@@ -57,6 +57,16 @@ class Annotation:
                           kps=[list(k) for k in d["kps"]] if d.get("kps") is not None else None)
 
 
+def _norm_classes(raw) -> list:
+    """Записи классов бывают строкой или без цвета/имени (старые и чужие проекты): приводим к {"name", "color"}."""
+    out = []
+    for i, c in enumerate(raw if isinstance(raw, list) else []):
+        name = c if isinstance(c, str) else (c.get("name") if isinstance(c, dict) else None)
+        color = c.get("color") if isinstance(c, dict) else None
+        out.append({"name": str(name) if name not in (None, "") else f"class_{i}", "color": color or PALETTE[i % len(PALETTE)]})
+    return out
+
+
 @dataclass
 class ImageEntry:
     path: str                      # absolute path in memory
@@ -71,7 +81,7 @@ class ImageEntry:
         return Path(self.path).name
 
     def snapshot(self):
-        return copy.deepcopy({"anns": [a.to_dict() for a in self.anns], "tag": self.tag})
+        return {"anns": [a.to_dict() for a in self.anns], "tag": self.tag}       # to_dict уже строит новые списки: deepcopy не нужен
 
     def restore(self, snap):
         if isinstance(snap, dict):
@@ -161,22 +171,49 @@ class Project:
         self.dirty = True
 
     # ---- images
+    def refresh_sizes(self, entries=None):
+        """Размер файла на диске отличается от записанного в проекте (картинку заменили/изменили после разметки).
+        Тот же кадр в другом масштабе - разметка пересчитывается; другая пропорция - картинка попадает в список «плохих».
+        -> (пересчитано, [путь, ...])"""
+        fixed, bad = 0, []
+        for e in (entries if entries is not None else self.images):
+            try:
+                w, h = imgio.size_of(e.path)
+            except Exception:  # noqa
+                continue
+            if (w, h) == (e.w, e.h):
+                continue
+            if e.w and e.h and abs(w / h - e.w / e.h) <= 0.01 * (e.w / e.h):
+                sx, sy = w / e.w, h / e.h
+                for a in e.anns:
+                    a.pts = [[x * sx, y * sy] for x, y in a.pts]
+                    if a.kps:
+                        a.kps = [[k[0] * sx, k[1] * sy, *k[2:]] for k in a.kps]
+                e.w, e.h = w, h
+                fixed += 1
+                self.dirty = True
+            else:
+                bad.append(e.path)
+        return fixed, bad
+
     def prepare_images(self, paths, progress=None) -> list:
         """Записи для новых картинок (читает размеры файлов, проект не меняет - можно вызывать из потока).
         progress(i, n) -> False прерывает."""
         known = {os.path.normcase(i.path) for i in self.images}
         out = []
+        self.last_skipped = []
         paths = list(paths)
         for i, p in enumerate(paths):
             if progress is not None and i % 50 == 0 and progress(i, len(paths)) is False:
                 break
-            p = str(Path(p).resolve())
+            p = imgio.canon_path(p)
             k = os.path.normcase(p)
             if k in known or not imgio.is_image(p):
                 continue
             try:
                 w, h = imgio.size_of(p)
-            except Exception:
+            except Exception as ex:  # noqa
+                self.last_skipped.append((p, type(ex).__name__))
                 continue
             out.append(ImageEntry(p, w, h))
             known.add(k)
@@ -251,7 +288,7 @@ class Project:
         pr = Project(data.get("name", path.stem))
         pr.recovered_from_backup = recovered
         pr.path = path
-        pr.classes = data.get("classes", [])
+        pr.classes = _norm_classes(data.get("classes", []))
         pr.presets = data.get("presets", {})
         pr.export = data.get("export", {})
         pr.keypoints = data.get("keypoints", [])
@@ -261,8 +298,15 @@ class Project:
             p = Path(str(d["path"]).replace("\\", "/") if not Path(d["path"]).is_absolute() else d["path"])
             if not p.is_absolute():
                 p = Path(os.path.normpath(os.path.join(path.parent.resolve(), p)))
-            pr.images.append(ImageEntry(str(p), d["w"], d["h"],
-                                        [Annotation.from_dict(a) for a in d.get("anns", [])],
-                                        d.get("reviewed", False), d.get("tag")))
+            anns = []
+            for a in d.get("anns", []):
+                try:
+                    an = Annotation.from_dict(a)
+                except (KeyError, TypeError, ValueError):
+                    continue                                   # повреждённую запись пропускаем, проект открывается
+                if an.kind in ("box", "pose") and len(an.pts) < 2 or an.kind in ("poly", "obb") and len(an.pts) < 3:
+                    continue                                   # пустая или вырожденная фигура ломала бы отрисовку
+                anns.append(an)
+            pr.images.append(ImageEntry(str(p), d["w"], d["h"], anns, d.get("reviewed", False), d.get("tag")))
         pr.dirty = False
         return pr

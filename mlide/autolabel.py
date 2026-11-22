@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -16,17 +17,113 @@ class Detection:
     name: str | None = None
     kps: list | None = None         # ключевые точки [[x, y, v], ...] (pose)
     obb: bool = False               # poly - повёрнутая рамка
+    is_cls: bool = False            # результат классификации всего кадра (box - весь кадр, не объект)
+
+
+class Cancelled(RuntimeError):
+    """Операция прервана пользователем."""
 
 
 def _letterbox(img, size):
+    """size - число (квадрат) или (высота, ширина). Возвращает (холст высота x ширина, r, left, top)."""
+    sh, sw = (size, size) if isinstance(size, (int, np.integer)) else (int(size[0]), int(size[1]))
     h, w = img.shape[:2]
-    r = min(size / h, size / w)
-    nh, nw = int(round(h * r)), int(round(w * r))
+    r = min(sh / h, sw / w)
+    nh, nw = min(sh, max(1, int(round(h * r)))), min(sw, max(1, int(round(w * r))))
     resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
-    top, left = (size - nh) // 2, (size - nw) // 2
-    canvas = np.full((size, size, 3), 114, np.uint8)
+    top, left = (sh - nh) // 2, (sw - nw) // 2
+    canvas = np.full((sh, sw, 3), 114, np.uint8)
     canvas[top:top + nh, left:left + nw] = resized
     return canvas, r, left, top
+
+
+def _center_crop_resize(img, size):
+    """Классификация как в Ultralytics: масштаб по меньшей стороне + центральная обрезка до (высота, ширина)."""
+    sh, sw = size
+    h, w = img.shape[:2]
+    r = max(sh / h, sw / w)
+    nh, nw = max(sh, int(round(h * r))), max(sw, int(round(w * r)))
+    resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    top, left = (nh - sh) // 2, (nw - sw) // 2
+    return resized[top:top + sh, left:left + sw]
+
+
+def _read_varint(f):
+    shift = val = 0
+    while True:
+        b = f.read(1)
+        if not b:
+            raise EOFError
+        val |= (b[0] & 0x7F) << shift
+        if not b[0] & 0x80:
+            return val
+        shift += 7
+        if shift > 70:
+            raise ValueError("bad varint")
+
+
+def onnx_metadata(path) -> dict:
+    """custom_metadata_map модели ONNX без создания сессии: разбор protobuf с пропуском больших полей (граф весов не читается)."""
+    meta = {}
+    with open(path, "rb") as f:
+        size = f.seek(0, 2)
+        f.seek(0)
+        while f.tell() < size:
+            tag = _read_varint(f)
+            fno, wt = tag >> 3, tag & 7
+            if wt == 0:
+                _read_varint(f)
+            elif wt == 1:
+                f.seek(8, 1)
+            elif wt == 5:
+                f.seek(4, 1)
+            elif wt == 2:
+                ln = _read_varint(f)
+                if fno == 14 and ln < 1 << 24:                     # ModelProto.metadata_props (StringStringEntryProto)
+                    buf = f.read(ln)
+                    key = val = ""
+                    pos = 0
+                    while pos < len(buf):
+                        t = buf[pos]
+                        pos += 1
+                        l2 = 0
+                        sh_ = 0
+                        while True:
+                            c = buf[pos]
+                            pos += 1
+                            l2 |= (c & 0x7F) << sh_
+                            sh_ += 7
+                            if not c & 0x80:
+                                break
+                        s = buf[pos:pos + l2].decode("utf-8", "replace")
+                        pos += l2
+                        if t >> 3 == 1:
+                            key = s
+                        elif t >> 3 == 2:
+                            val = s
+                    meta[key] = val
+                else:
+                    f.seek(ln, 1)
+            else:
+                raise ValueError("unsupported wire type")
+    return meta
+
+
+def _parse_names(meta):
+    import ast
+    try:
+        nm = ast.literal_eval(meta["names"]) if "names" in meta else None
+        if isinstance(nm, dict):
+            return [str(nm[k]) for k in sorted(nm)]
+        if isinstance(nm, (list, tuple)):
+            return [str(x) for x in nm]
+    except Exception:  # noqa
+        pass
+    return None
+
+
+def _round32(v):
+    return max(32, int(-(-int(v) // 32) * 32))
 
 
 class OnnxYolo:
@@ -39,32 +136,74 @@ class OnnxYolo:
 
     def __init__(self, path, imgsz=640):
         import ast
+        import os
         import onnxruntime as ort
-        with open(path, "rb") as f:                              # байты, а не путь: кириллица в пути
-            raw = f.read()
+        p = Path(str(path))
         so = ort.SessionOptions()
         so.log_severity_level = 3
-        self.sess = ort.InferenceSession(raw, so, providers=["CPUExecutionProvider"])
+        so.intra_op_num_threads = max(1, min(8, (os.cpu_count() or 2) - 1))     # оставляем ядро интерфейсу
+        # внешние веса (.onnx_data / .data рядом): грузим по пути, иначе ORT не найдёт данные; иначе байтами (кириллица в пути)
+        ext = any(q.exists() for q in (p.with_name(p.name + "_data"), p.with_suffix(".data")))
+        src = str(p) if ext else None
+        if src is None:
+            with open(p, "rb") as f:
+                src = f.read()
+        avail = set(ort.get_available_providers())
+        provs = [x for x in ("CUDAExecutionProvider", "DmlExecutionProvider") if x in avail]
+        self.provider = "CPUExecutionProvider"
+        self.sess = None
+        for pv in provs:
+            try:
+                so2 = ort.SessionOptions()
+                so2.log_severity_level = 3
+                so2.intra_op_num_threads = so.intra_op_num_threads
+                if pv == "DmlExecutionProvider":
+                    so2.enable_mem_pattern = False
+                    so2.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                self.sess = ort.InferenceSession(src, so2, providers=[pv, "CPUExecutionProvider"])
+                self.provider = pv
+                break
+            except Exception:  # noqa
+                self.sess = None
+        if self.sess is None:
+            self.sess = ort.InferenceSession(src, so, providers=["CPUExecutionProvider"])
         inp = self.sess.get_inputs()[0]
         self.input_name = inp.name
-        shp = inp.shape
-        self.size = (int(shp[2]), int(shp[3])) if len(shp) == 4 and isinstance(shp[2], int) and isinstance(shp[3], int) else (imgsz, imgsz)
-        self.imgsz = self.size[0]
+        self.fp16 = inp.type == "tensor(float16)"
         meta = {}
         try:
             meta = dict(self.sess.get_modelmeta().custom_metadata_map or {})
         except Exception:  # noqa
             pass
+        shp = list(inp.shape)
+        self.nhwc = False
+        if len(shp) == 4 and shp[3] in (1, 3) and shp[1] not in (1, 3) and isinstance(shp[1], int):
+            self.nhwc = True                                       # вход (1, H, W, C)
+            hs, ws = shp[1], shp[2]
+        else:
+            hs, ws = (shp[2], shp[3]) if len(shp) == 4 else (None, None)
+        if isinstance(hs, int) and isinstance(ws, int) and hs > 0 and ws > 0:
+            self.size = (int(hs), int(ws))
+        else:                                                       # динамический вход: imgsz из метаданных, иначе из окна; кратно 32
+            ms = None
+            try:
+                v = ast.literal_eval(meta["imgsz"]) if "imgsz" in meta else None
+                if isinstance(v, (list, tuple)) and len(v) == 2:
+                    ms = (_round32(v[0]), _round32(v[1]))
+                elif isinstance(v, int):
+                    ms = (_round32(v), _round32(v))
+            except Exception:  # noqa
+                ms = None
+            self.size = ms or (_round32(imgsz), _round32(imgsz))
+        self.imgsz = self.size[0]
         self.task = (meta.get("task") or "").lower() or None
-        self.names = None
+        self.names = _parse_names(meta)
         try:
-            nm = ast.literal_eval(meta["names"]) if "names" in meta else None
-            if isinstance(nm, dict):
-                self.names = [str(nm[k]) for k in sorted(nm)]
-            elif isinstance(nm, (list, tuple)):
-                self.names = [str(x) for x in nm]
+            o0s = self.sess.get_outputs()[0].shape
+            nout = len(self.sess.get_outputs())
         except Exception:  # noqa
-            pass
+            o0s, nout = [], 0
+        self._cls_pre = self.task == "classify" or (self.task is None and nout == 1 and len(o0s) == 2)
         self.kpt_shape = None
         try:
             ks = ast.literal_eval(meta["kpt_shape"]) if "kpt_shape" in meta else None
@@ -97,11 +236,20 @@ class OnnxYolo:
     def predict(self, img, conf=0.25, iou=0.45):
         H, W = img.shape[:2]
         sh, sw = self.size
-        lb, r, left, top = _letterbox(img, sw if sw == sh else max(sw, sh))
-        if lb.shape[0] != sh or lb.shape[1] != sw:
-            lb = cv2.resize(lb, (sw, sh))
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        elif img.shape[2] == 4:
+            img = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+        if self._cls_pre:                                          # классификация: масштаб + центральная обрезка, без серых полей
+            lb, r, left, top = _center_crop_resize(img, (sh, sw)), 1.0, 0, 0
+        else:                                                       # сразу в (sh, sw): r/left/top согласованы с реальным входом
+            lb, r, left, top = _letterbox(img, (sh, sw))
         blob = cv2.dnn.blobFromImage(lb, 1 / 255.0, (sw, sh), swapRB=True)
-        outs = self.sess.run(None, {self.input_name: blob.astype(np.float32)})
+        if self.nhwc:
+            blob = np.ascontiguousarray(blob.transpose(0, 2, 3, 1))
+        blob = blob.astype(np.float16 if self.fp16 else np.float32)
+        outs = [np.asarray(x, dtype=np.float32) if getattr(x, "dtype", None) == np.float16 else x
+                for x in self.sess.run(None, {self.input_name: blob})]
         kind = self._kind(outs)
         if kind == "cls":
             p = np.asarray(outs[0]).reshape(-1)
@@ -109,7 +257,9 @@ class OnnxYolo:
             c = float(p[k])
             if c < conf:
                 return []
-            return [Detection(k, c, (0.0, 0.0, float(W), float(H)), None, self.names[k] if self.names and k < len(self.names) else None)]
+            d = Detection(k, c, (0.0, 0.0, float(W), float(H)), None, self.names[k] if self.names and k < len(self.names) else None)
+            d.is_cls = True
+            return [d]
         o = np.asarray(outs[0])
         o = o[0] if o.ndim == 3 else o
         if kind == "e2e":
@@ -129,6 +279,11 @@ class OnnxYolo:
             extra = ks[0] * ks[1]
         elif kind == "obb":
             extra = 1
+        if kind in ("seg", "pose", "obb") and o.ndim == 2 and o.shape[0] <= 1000 and o.shape[1] == 6 + extra \
+                and not (self.names and o.shape[1] == 4 + len(self.names) + extra):
+            # end-to-end (v26) seg/pose/obb: строки (x1,y1,x2,y2,conf,cls,...) - не наш формат; раньше разбирался бы как обычный и давал мусор
+            raise RuntimeError("Модель экспортирована в end-to-end формате (seg/pose/obb без NMS), он не поддерживается. "
+                               "Экспортируйте с параметром end2end=False или используйте .pt.")
         # какая ось - «каналы» (4 + классы + дополнительные), а какая - «якоря»: по известному числу каналов, иначе по меньшей оси
         # (правило «меньшая ось» одно подводит при очень малом входе и многих классах: якорей меньше, чем каналов)
         chan = (4 + len(self.names) + extra) if self.names else None
@@ -198,19 +353,19 @@ class OnnxYolo:
         left, top, r = lbinfo
         W, H = wh
         nm, mh, mw = protos.shape
-        m = 1.0 / (1.0 + np.exp(-(coef @ protos.reshape(nm, -1)).reshape(mh, mw)))
-        m = cv2.resize(m, (sw, sh), interpolation=cv2.INTER_LINEAR)
-        x1, y1, x2, y2 = [int(round(v)) for v in box_lb]
-        crop = np.zeros_like(m)
-        x1, y1, x2, y2 = max(0, x1), max(0, y1), min(sw, x2), min(sh, y2)
-        crop[y1:y2, x1:x2] = m[y1:y2, x1:x2]
-        # убираем поля letterbox и возвращаем размер исходной картинки
-        nw, nh = int(round(W * r)), int(round(H * r))
-        t, l = int(round(top)), int(round(left))
-        crop = crop[t:t + nh, l:l + nw]
-        if crop.size == 0:
+        logits = (np.asarray(coef, np.float32) @ protos.reshape(nm, -1).astype(np.float32)).reshape(mh, mw)
+        # рамка объекта в координатах исходной картинки; маска считается только внутри неё (не на весь WxH)
+        bx1, by1 = max(0, int(np.floor((box_lb[0] - left) / r))), max(0, int(np.floor((box_lb[1] - top) / r)))
+        bx2, by2 = min(W, int(np.ceil((box_lb[2] - left) / r))), min(H, int(np.ceil((box_lb[3] - top) / r)))
+        bw, bh = bx2 - bx1, by2 - by1
+        if bw < 1 or bh < 1:
             return None
-        mask = (cv2.resize(crop, (W, H), interpolation=cv2.INTER_LINEAR) > 0.5).astype(np.uint8)
+        # пиксель (u, v) рамки -> координата в прототипах (центры пикселей, билинейно, как при увеличении маски до входа)
+        ax, ay = r * mw / sw, r * mh / sh
+        M = np.array([[ax, 0, (bx1 + 0.5) * ax + left * mw / sw - 0.5],
+                      [0, ay, (by1 + 0.5) * ay + top * mh / sh - 0.5]], np.float32)
+        crop = cv2.warpAffine(logits, M, (bw, bh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+        mask = (crop > 0).astype(np.uint8)                         # logit > 0  <=>  сигмоида > 0.5
         cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not cnts:
             return None
@@ -218,7 +373,7 @@ class OnnxYolo:
         if cv2.contourArea(c) < 4:
             return None
         c = cv2.approxPolyDP(c, 0.002 * cv2.arcLength(c, True), True)
-        return [[float(x), float(y)] for x, y in c.reshape(-1, 2)] if len(c) >= 3 else None
+        return [[float(x + bx1), float(y + by1)] for x, y in c.reshape(-1, 2)] if len(c) >= 3 else None
 
 
 class UltralyticsModel:
@@ -236,20 +391,71 @@ class UltralyticsModel:
     def predict(self, img, conf=0.25, iou=0.45):
         res = self.model.predict(img, conf=conf, iou=iou, imgsz=self.imgsz, verbose=False)[0]
         dets = []
+        H, W = img.shape[:2]
+        nm = lambda c: self.names.get(int(c)) if isinstance(self.names, dict) else None  # noqa: E731
+        if getattr(res, "probs", None) is not None:                          # классификация
+            k = int(res.probs.top1)
+            c = float(res.probs.top1conf)
+            if c >= conf:
+                d = Detection(k, c, (0.0, 0.0, float(W), float(H)), None, nm(k))
+                d.is_cls = True
+                dets.append(d)
+            return dets
+        if getattr(res, "obb", None) is not None:                            # повёрнутые рамки
+            corners = res.obb.xyxyxyxy.cpu().numpy().reshape(-1, 4, 2)
+            for q, c, s in zip(corners, res.obb.cls.cpu().numpy().astype(int), res.obb.conf.cpu().numpy()):
+                poly = [[float(x), float(y)] for x, y in q]
+                xs, ys = [p[0] for p in poly], [p[1] for p in poly]
+                d = Detection(int(c), float(s), (min(xs), min(ys), max(xs), max(ys)), poly, nm(c))
+                d.obb = True
+                dets.append(d)
+            return dets
         if res.boxes is None:
             return dets
+        kp_all = res.keypoints.data.cpu().numpy() if getattr(res, "keypoints", None) is not None else None
         xyxy = res.boxes.xyxy.cpu().numpy()
         cls = res.boxes.cls.cpu().numpy().astype(int)
         cf = res.boxes.conf.cpu().numpy()
         polys = res.masks.xy if getattr(res, "masks", None) is not None else [None] * len(cls)
-        for b, c, s, p in zip(xyxy, cls, cf, polys):
-            dets.append(Detection(int(c), float(s), tuple(map(float, b)),
-                                  p.tolist() if p is not None and len(p) >= 3 else None,
-                                  self.names.get(int(c)) if isinstance(self.names, dict) else None))
+        for j, (b, c, s, p) in enumerate(zip(xyxy, cls, cf, polys)):
+            d = Detection(int(c), float(s), tuple(map(float, b)), p.tolist() if p is not None and len(p) >= 3 else None, nm(c))
+            if kp_all is not None and j < len(kp_all):
+                d.kps = [[float(x), float(y), (2 if (len(k) < 3 or k[2] >= 0.5) else 0)] for k in kp_all[j] for x, y in [k[:2]]]
+            dets.append(d)
         return dets
 
 
-def resolve_weights(path) -> str:
+def model_names(path) -> list | None:
+    """Названия классов, записанные в ONNX-модели при экспорте Ultralytics (в порядке номеров), или None."""
+    p = Path(path)
+    if p.suffix.lower() != ".onnx":
+        sib = p.with_suffix(".onnx")
+        if not sib.exists():
+            return None
+        p = sib
+    try:                                                       # дёшево: читаем только метаданные, без создания сессии ONNX Runtime
+        return _parse_names(onnx_metadata(p))
+    except Exception:  # noqa
+        return None
+
+
+def _kill_tree(pr):
+    import subprocess
+    import sys
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pr.pid)], capture_output=True, timeout=10,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        pr.kill()
+    except Exception:  # noqa
+        pass
+    try:
+        pr.communicate(timeout=5)
+    except Exception:  # noqa
+        pass
+
+
+def resolve_weights(path, cancel=None) -> str:
     """.pt без установленного ultralytics (так в собранном приложении): берём готовый .onnx рядом или конвертируем
     системным Python, в котором есть ultralytics. Возвращает путь к модели, которую можно загрузить."""
     from pathlib import Path
@@ -277,7 +483,22 @@ def resolve_weights(path) -> str:
         pr = subprocess.Popen([py, "-c", code, str(p)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                               encoding="utf-8", errors="replace", env=paths.child_env(),
                               creationflags=(subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0))
-    out = pr.communicate(timeout=600)[0] or ""
+    import subprocess
+    import time
+    deadline = time.monotonic() + 600
+    out = ""
+    while True:                                                # короткие ожидания: можно прервать и не зависнуть навсегда
+        try:
+            out = pr.communicate(timeout=0.3)[0] or ""
+            break
+        except subprocess.TimeoutExpired:
+            if cancel is not None and cancel():
+                _kill_tree(pr)
+                raise Cancelled("cancelled")
+            if time.monotonic() > deadline:
+                _kill_tree(pr)
+                raise RuntimeError("Преобразование .pt в .onnx не уложилось в 10 минут и было остановлено. "
+                                   "Сделайте экспорт вручную: «Результаты» → «Экспорт модели…».")
     if pr.returncode != 0:
         tail = " ".join(out.strip().splitlines()[-2:])
         raise RuntimeError("Не удалось преобразовать .pt в .onnx (в Python нужен пакет ultralytics: Обучение → «Установить "
@@ -290,8 +511,8 @@ def resolve_weights(path) -> str:
     raise RuntimeError("Преобразование в .onnx не создало файл. Сделайте экспорт вручную: «Результаты» → «Экспорт модели…».")
 
 
-def load_model(path, imgsz=640):
-    path = resolve_weights(path)
+def load_model(path, imgsz=640, cancel=None):
+    path = resolve_weights(path, cancel)
     if str(path).lower().endswith(".onnx"):
         return OnnxYolo(path, imgsz)
     return UltralyticsModel(path, imgsz)

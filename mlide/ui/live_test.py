@@ -14,9 +14,9 @@ import yaml
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-                               QPushButton, QSpinBox, QTextBrowser, QVBoxLayout)
+                               QPushButton, QSizePolicy, QSpinBox, QTextBrowser, QVBoxLayout)
 
-from .. import autolabel, imgio
+from .. import autolabel, imgio, video
 from ..model import PALETTE
 from .dialogs import add_tips, hex_to_bgr
 from . import icons, style
@@ -24,6 +24,9 @@ from .learn import cards_html
 
 
 def class_names_for(model_path: str, project) -> list[str]:
+    nm = autolabel.model_names(model_path)                    # названия в самой модели - самый надёжный источник (порядок обучения)
+    if nm:
+        return nm
     p = Path(model_path).resolve()
     for up in [p.parent, p.parent.parent, p.parent.parent.parent, p.parent.parent.parent.parent]:
         y = up / "data.yaml"
@@ -61,20 +64,29 @@ def draw_dets(img, dets, names):
     return out
 
 
-def open_capture(src):
-    cap = cv2.VideoCapture(int(src)) if str(src).isdigit() else None
-    if cap is None:
-        p = str(src)
-        cap = cv2.VideoCapture(p)
-        if not cap.isOpened():                       # Windows: путь с кириллицей - пробуем короткое имя
-            try:
-                import ctypes
-                buf = ctypes.create_unicode_buffer(1024)
-                if ctypes.windll.kernel32.GetShortPathNameW(p, buf, 1024):
-                    cap = cv2.VideoCapture(buf.value)
-            except Exception:
-                pass
-    return cap
+_ALIVE = set()          # потоки живут, пока не завершатся, даже если окно уже закрыто (иначе падение при удалении QThread)
+
+
+def _keep(th):
+    _ALIVE.add(th)
+    th.finished.connect(lambda t=th: (_ALIVE.discard(t), t.deleteLater()))
+    return th
+
+
+def open_source(src, stack):
+    """Камера (номер) или файл. Файл открывается через video._open_capture (короткое имя / хардлинк / копия для не-ASCII путей);
+    очистка - через ExitStack. Бросает ValueError, если не открылось."""
+    if str(src).isdigit():
+        cap = cv2.VideoCapture(int(src), cv2.CAP_DSHOW) if sys.platform == "win32" else cv2.VideoCapture(int(src))
+        stack.callback(cap.release)
+        if not cap.isOpened():
+            raise ValueError("Не удалось открыть камеру (занята другим приложением или не подключена).")
+        try:
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)              # без очереди старых кадров: меньше задержка
+        except Exception:
+            pass
+        return cap
+    return stack.enter_context(video._open_capture(src))
 
 
 class _Scan(QThread):
@@ -84,6 +96,8 @@ class _Scan(QThread):
     def run(self):
         out = []
         for i in range(5):
+            if self.isInterruptionRequested():
+                return
             try:
                 cap = cv2.VideoCapture(i, cv2.CAP_DSHOW) if sys.platform == "win32" else cv2.VideoCapture(i)
                 if cap is not None and cap.isOpened():
@@ -107,9 +121,14 @@ class _Runner(QThread):
         super().__init__()
         self.model_path, self.src, self.conf, self.iou, self.imgsz, self.names = model_path, src, conf, iou, imgsz, names
         self._stop = False
+        self._busy = False                        # интерфейс ещё рисует прошлый кадр: новые не шлём (нет разрастания очереди)
 
     def stop(self):
         self._stop = True
+        self.requestInterruption()
+
+    def ack(self):
+        self._busy = False
 
     def run(self):
         try:
@@ -119,15 +138,22 @@ class _Runner(QThread):
 
     def _run(self):
         try:
-            model = autolabel.load_model(self.model_path, self.imgsz)
+            model = autolabel.load_model(self.model_path, self.imgsz, cancel=lambda: self._stop)
+        except autolabel.Cancelled:
+            self.ended.emit("")
+            return
         except Exception as e:  # noqa
             self.ended.emit(f"Не удалось загрузить модель: {e}")
+            return
+        if self._stop:
+            self.ended.emit("")
             return
         if getattr(model, "names", None):                        # названия классов, записанные в самой модели, надёжнее файла рядом
             self.names = list(model.names.values()) if isinstance(model.names, dict) else list(model.names)
         if imgio.is_image(self.src):                      # одиночное фото: одна проверка и показ результата
-            img = imgio.imread(self.src)
-            if img is None:
+            try:
+                img = imgio.imread(self.src)
+            except (OSError, ValueError):
                 self.ended.emit("Не удалось открыть изображение.")
                 return
             t0 = time.perf_counter()
@@ -140,25 +166,50 @@ class _Runner(QThread):
             self.frame.emit(QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy(), ms, 0.0)
             self.ended.emit("")
             return
-        cap = open_capture(self.src)
-        if not cap.isOpened():
-            self.ended.emit("Не удалось открыть источник видео (проверьте файл или номер камеры).")
-            return
+        from contextlib import ExitStack
         t_prev, ema = time.perf_counter(), None
-        try:
-            self._loop(cap, model, t_prev, ema)
-        finally:
-            cap.release()                                    # камера освобождается и при ошибке
-        self.ended.emit("")
+        with ExitStack() as st:                              # камера/временный файл освобождаются и при ошибке
+            try:
+                cap = open_source(self.src, st)
+            except ValueError as e:
+                self.ended.emit(str(e) or "Не удалось открыть источник видео (проверьте файл или номер камеры).")
+                return
+            msg = self._loop(cap, model, t_prev, ema)
+        self.ended.emit(msg or "")
 
     def _loop(self, cap, model, t_prev, ema):
+        is_cam = str(self.src).isdigit()
+        fps_src = 0.0
+        if not is_cam:
+            try:
+                fps_src = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            except Exception:
+                fps_src = 0.0
+            if not (0 < fps_src < 1000):
+                fps_src = 0.0
+        period = 1.0 / fps_src if fps_src else 0.0           # файл играем в реальном времени, а не «как быстро считается»
+        cam_fails = 0
         while not self._stop and not self.isInterruptionRequested():
+            if self._busy:
+                self.msleep(5)
+                continue
+            t_loop = time.perf_counter()
             ok, img = cap.read()
             if not ok:
-                if str(self.src).isdigit():
-                    break
+                if is_cam:
+                    cam_fails += 1
+                    if cam_fails >= 5:
+                        return "Камера перестала отдавать кадры (отключена или занята другой программой)."
+                    self.msleep(60)
+                    continue
+                fails = getattr(self, "_fails", 0) + 1
+                self._fails = fails
+                if fails >= 3:                                # после перемотки кадров снова нет: в файле нет читаемых кадров
+                    return "В видеофайле нет читаемых кадров (файл пустой или повреждён)."
                 cap.set(cv2.CAP_PROP_POS_FRAMES, 0)          # видеофайл: по кругу
                 continue
+            self._fails = 0
+            cam_fails = 0
             t0 = time.perf_counter()
             dets = model.predict(img, self.conf, self.iou)
             ms = (time.perf_counter() - t0) * 1000
@@ -169,31 +220,60 @@ class _Runner(QThread):
             ema = fps if ema is None else 0.9 * ema + 0.1 * fps
             rgb = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
             h, w = rgb.shape[:2]
+            self._busy = True
             self.frame.emit(QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy(), ms, ema)
+            if period:
+                while not self._stop and time.perf_counter() - t_loop < period:
+                    self.msleep(2)
+        return ""
 
 
 class _Bench(QThread):
     done = Signal(dict)
     failed = Signal(str)
 
-    def __init__(self, model_path, imgsz, frame):
+    def __init__(self, model_path, imgsz, src):
         super().__init__()
-        self.model_path, self.imgsz, self.frame = model_path, imgsz, frame
+        self.model_path, self.imgsz, self.src = model_path, imgsz, src
+
+    def _grab(self):
+        """Кадр из выбранного источника (в потоке, а не в интерфейсе); None - случайная картинка."""
+        if not self.src:
+            return None
+        if imgio.is_image(self.src):
+            try:
+                return imgio.imread(self.src)
+            except (OSError, ValueError):
+                return None
+        from contextlib import ExitStack
+        try:
+            with ExitStack() as st:
+                ok, fr = open_source(self.src, st).read()
+                return fr if ok else None
+        except Exception:  # noqa
+            return None
 
     def run(self):
         try:
-            model = autolabel.load_model(self.model_path, self.imgsz)
-            img = self.frame if self.frame is not None else np.random.randint(0, 255, (self.imgsz, self.imgsz, 3), np.uint8)
+            model = autolabel.load_model(self.model_path, self.imgsz, cancel=self.isInterruptionRequested)
+            frame = self._grab()
+            img = frame if frame is not None else np.random.randint(0, 255, (self.imgsz, self.imgsz, 3), np.uint8)
             for _ in range(5):
+                if self.isInterruptionRequested():
+                    return
                 model.predict(img, 0.25, 0.45)
             ts = []
             for _ in range(60):
+                if self.isInterruptionRequested():
+                    return
                 t = time.perf_counter()
                 model.predict(img, 0.25, 0.45)
                 ts.append((time.perf_counter() - t) * 1000)
             ts.sort()
             self.done.emit({"mean": statistics.mean(ts), "median": statistics.median(ts), "p95": ts[int(len(ts) * 0.95) - 1],
                             "min": ts[0], "n": len(ts)})
+        except autolabel.Cancelled:
+            return
         except Exception as e:  # noqa
             self.failed.emit(f"{type(e).__name__}: {e}")
 
@@ -208,7 +288,8 @@ class LiveTestDialog(QDialog):
         row = QHBoxLayout()
         self.model = QLineEdit(project.export.get("auto_model", ""))
         self.model.setPlaceholderText("Модель .onnx / .pt")
-        self._scan = _Scan()
+        self._pending = False
+        self._scan = _keep(_Scan())
         self._scan.found.connect(self._cams_found)
         b = QPushButton("Обзор…")
         b.clicked.connect(self._browse_model)
@@ -265,6 +346,7 @@ class LiveTestDialog(QDialog):
         self.view = QLabel("Выберите модель и источник, затем нажмите «Запустить»")
         self.view.setAlignment(Qt.AlignCenter)
         self.view.setMinimumSize(640, 400)
+        self.view.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)     # pixmap не должен мешать уменьшать окно
         self.view.setStyleSheet(f"background:{style.CANVAS};border-radius:8px;")
         lay.addWidget(self.view, 1)
         self.result = QTextBrowser()
@@ -338,23 +420,37 @@ class LiveTestDialog(QDialog):
         if not src:
             QMessageBox.information(self, "Проверка модели", "Выберите камеру, видео или фото.")
             return
-        if self.runner is not None and self.runner.isRunning():
+        if self.runner is not None:                       # прежний ещё жив: никогда не запускаем второй поверх - останавливаем и ждём finished
             self.runner.stop()
-            self.runner.wait(3000)
+            self._pending = True
+            self.stats.setText("остановка предыдущей проверки…")
+            return
+        self._pending = False
         self.result.clear()
-        self.runner = _Runner(m, src, self.conf.value(), 0.45, self.imgsz.value(), class_names_for(m, self.project))
-        self.runner.frame.connect(self._frame)
-        self.runner.dets.connect(self._photo_dets)
-        self.runner.ended.connect(self._ended)
-        self.runner.start()
+        r = _keep(_Runner(m, src, self.conf.value(), 0.45, self.imgsz.value(), class_names_for(m, self.project)))
+        self.runner = r
+        r.frame.connect(self._frame)
+        r.dets.connect(self._photo_dets)
+        r.ended.connect(self._ended)
+        r.finished.connect(self._runner_finished)
+        r.start()
         self.start.setEnabled(False)
         self.stop.setEnabled(True)
         self.stats.setText("запуск…")
 
+    def _runner_finished(self):
+        self.runner = None
+        self.start.setEnabled(True)
+        self.stop.setEnabled(False)
+        if self._pending and self.isVisible():
+            self._start()
+
     def _frame(self, img, ms, fps):
         self._last = img
-        self.view.setPixmap(QPixmap.fromImage(img).scaled(self.view.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        self.view.setPixmap(QPixmap.fromImage(img).scaled(self.view.size(), Qt.KeepAspectRatio, Qt.FastTransformation))
         self.stats.setText(f"модель: {ms:.0f} мс" + (f"/кадр · показ: {fps:.1f} кадр/с" if fps else ""))
+        if self.runner is not None:
+            self.runner.ack()
 
     def _photo_dets(self, items):
         if not items:
@@ -367,35 +463,35 @@ class LiveTestDialog(QDialog):
         self.result.setHtml(cards_html([("ok" if items else "warn", f"Найдено объектов: {len(items)}", body)]))
 
     def _ended(self, msg):
-        self.start.setEnabled(True)
-        self.stop.setEnabled(False)
         if msg:
             self.stats.setText(f"<span style='color:#ff6b6b'>{msg}</span>")
 
     def _stop(self):
+        self._pending = False
         if self.runner:
             self.runner.stop()
 
     def _bench(self):
+        if self.bench is not None:
+            return
         m = self._check()
         if not m:
             return
-        frame = None
-        sv = self._src_value()
-        if sv and imgio.is_image(sv):
-            frame = imgio.imread(sv)
-        elif sv:
-            cap = open_capture(sv)
-            if cap is not None and cap.isOpened():
-                ok, frame = cap.read()
-                cap.release()
-                frame = frame if ok else None
         self.benchbtn.setEnabled(False)
         self.stats.setText("замер… (около 10 секунд)")
-        self.bench = _Bench(m, self.imgsz.value(), frame)
-        self.bench.done.connect(self._bench_done)
-        self.bench.failed.connect(lambda e: (self.stats.setText(f"<span style='color:#ff6b6b'>{e}</span>"), self.benchbtn.setEnabled(True)))
-        self.bench.start()
+        b = _keep(_Bench(m, self.imgsz.value(), self._src_value()))      # кадр берётся внутри потока, не в интерфейсе
+        self.bench = b
+        b.done.connect(self._bench_done)
+        b.failed.connect(self._bench_failed)
+        b.finished.connect(self._bench_finished)
+        b.start()
+
+    def _bench_failed(self, e):
+        self.stats.setText(f"<span style='color:#ff6b6b'>{e}</span>")
+
+    def _bench_finished(self):
+        self.bench = None
+        self.benchbtn.setEnabled(True)
 
     def _bench_done(self, r):
         self.benchbtn.setEnabled(True)
@@ -411,15 +507,33 @@ class LiveTestDialog(QDialog):
             ("info", "Как читать", "На видеокарте/в TensorRT модель обычно в разы быстрее; на ESP32-S3 и подобных устройствах - в десятки раз "
                                    "медленнее, чем на ПК.")]))
 
+    def _shutdown(self):
+        """Останавливаем потоки и отключаем их сигналы. Сами потоки доживают в _ALIVE до завершения (удалять живой QThread нельзя)."""
+        self._pending = False
+        links = ((self.runner, (("frame", self._frame), ("dets", self._photo_dets), ("ended", self._ended),
+                                ("finished", self._runner_finished))),
+                 (self.bench, (("done", self._bench_done), ("failed", self._bench_failed), ("finished", self._bench_finished))),
+                 (self._scan, (("found", self._cams_found),)))
+        for th, sigs in links:
+            if th is None:
+                continue
+            try:
+                th.requestInterruption()
+                if hasattr(th, "stop"):
+                    th.stop()
+            except RuntimeError:
+                continue
+            for s, slot in sigs:                          # только свои слоты: служебное удаление по finished остаётся
+                try:
+                    getattr(th, s).disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+        self.runner = self.bench = None
+
     def closeEvent(self, e):
-        self._scan.wait(3000)
-        self._stop()
-        if self.runner:
-            self.runner.wait(2000)
+        self._shutdown()
         super().closeEvent(e)
 
     def reject(self):
-        self._stop()
-        if self.runner:
-            self.runner.wait(2000)
+        self._shutdown()
         super().reject()

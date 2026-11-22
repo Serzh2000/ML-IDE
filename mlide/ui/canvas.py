@@ -46,13 +46,25 @@ class Canvas(QWidget):
         self._pending_undo = False
         self._sam_pts: list = []
         self._sam_poly: list | None = None
+        self._sam_extra: list = []         # дополнительные части маски (отдельные полигоны)
         self._obb: dict | None = None        # повёрнутая рамка в процессе: stage 1 - ось, stage 2 - ширина
         self._pose_box: tuple | None = None  # поза в процессе: рамка нарисована, ставим точки
         self._pose_kps: list = []
         self._fitted = True
+        self._co = None                      # метка «последнее действие - сдвиг/поворот клавишей»: серия автоповтора = один шаг отмены
+        self.beforeChange.connect(self._reset_co)
+
+    def _reset_co(self):
+        self._co = None
 
     # ------------------------------------------------------------------ public
     def set_entry(self, entry: ImageEntry | None, image: QImage | None):
+        if self._drag and self._drag.get("dirty"):          # перетаскивание оборвано сменой кадра: изменение уже в данных
+            try:
+                self.get_project().dirty = True
+            except Exception:  # noqa
+                pass
+        self._co = None
         self.entry, self.image = entry, image
         self.selected = None
         self._poly = []
@@ -102,6 +114,10 @@ class Canvas(QWidget):
             self.entry.anns.remove(a)
             self.select(None)
             self.changed.emit()
+        elif self.entry is not None and self.entry.tag is not None:      # класс кадра (классификация) тоже можно убрать
+            self.beforeChange.emit()
+            self.entry.tag = None
+            self.changed.emit()
 
     def cancel_poly(self):
         self._poly = []
@@ -113,26 +129,32 @@ class Canvas(QWidget):
     def cancel_sam(self):
         self._sam_pts = []
         self._sam_poly = None
+        self._sam_extra = []
         self.update()
 
-    def set_sam_preview(self, poly):
+    def set_sam_preview(self, poly, extra=None):
         self._sam_poly = poly
+        self._sam_extra = list(extra or []) if poly else []
         self.update()
 
     def accept_sam(self, as_box=False):
         if not self._sam_poly or not self.entry:
             return False
         if as_box:
-            xs = [p[0] for p in self._sam_poly]
-            ys = [p[1] for p in self._sam_poly]
+            allp = list(self._sam_poly) + [q for ex in self._sam_extra for q in ex]
+            xs = [p[0] for p in allp]
+            ys = [p[1] for p in allp]
             ann = Annotation(self.cur_class, "box", [[min(xs), min(ys)], [max(xs), max(ys)]])
         else:
             ann = Annotation(self.cur_class, "poly", [list(p) for p in self._sam_poly])
         self.beforeChange.emit()
         self.entry.anns.append(ann)
+        if not as_box:                                    # остальные крупные части объекта - отдельными полигонами
+            for ex in self._sam_extra:
+                self.entry.anns.append(Annotation(self.cur_class, "poly", [list(p) for p in ex]))
         self.selected = ann.id
         self.selectionChanged.emit(ann.id)
-        self._sam_pts, self._sam_poly = [], None
+        self._sam_pts, self._sam_poly, self._sam_extra = [], None, []
         self.changed.emit()
         self.update()
         return True
@@ -146,6 +168,35 @@ class Canvas(QWidget):
 
     def _clamp(self, p: QPointF) -> QPointF:
         return QPointF(min(max(p.x(), 0), self.image.width()), min(max(p.y(), 0), self.image.height()))
+
+    @staticmethod
+    def _ann_points(a: Annotation):
+        """Все точки объекта, которые должны лежать в кадре: вершины и видимые ключевые точки."""
+        pts = list(a.pts)
+        pts += [k for k in (a.kps or []) if k[2] > 0]
+        return pts
+
+    def _clamp_shift(self, a: Annotation, dx, dy):
+        """Сдвиг (dx, dy), урезанный так, чтобы все точки объекта (включая ключевые) остались в [0,W]x[0,H]."""
+        pts = self._ann_points(a)
+        W, H = self.image.width(), self.image.height()
+        xs = [q[0] for q in pts]
+        ys = [q[1] for q in pts]
+        lo_x, hi_x = -min(xs), W - max(xs)
+        lo_y, hi_y = -min(ys), H - max(ys)
+        if lo_x > hi_x:                       # объект уже шире кадра: не двигаем по этой оси
+            lo_x = hi_x = 0.0
+        if lo_y > hi_y:
+            lo_y = hi_y = 0.0
+        return max(lo_x, min(hi_x, dx)), max(lo_y, min(hi_y, dy))
+
+    def _fits(self, pts, eps=1e-6) -> bool:
+        W, H = self.image.width(), self.image.height()
+        return all(-eps <= q[0] <= W + eps and -eps <= q[1] <= H + eps for q in pts)
+
+    def _min_px(self, floor=2.0):
+        """Минимальный размер нового объекта в пикселях изображения: ~4 экранных px, но не меньше floor."""
+        return max(floor, 4.0 / max(self.scale, 1e-6))
 
     def _color(self, cls) -> QColor:
         pr = self.get_project()
@@ -174,7 +225,13 @@ class Canvas(QWidget):
         p.restore()
         p.setRenderHint(QPainter.Antialiasing, True)
 
+        vis = QRectF(self.rect()).adjusted(-60, -60, 60, 60)
         for a in self.entry.anns:
+            if a.id != self.selected:                       # 20 тысяч объектов на кадре: вне окна и меньше пикселя не рисуем
+                bx1, by1, bx2, by2 = a.bbox()
+                r = QRectF(self.to_view(bx1, by1), self.to_view(bx2, by2)).normalized()
+                if not r.intersects(vis) or (r.width() < 1 and r.height() < 1):
+                    continue
             self._paint_ann(p, a)
 
         # in-progress polygon
@@ -194,6 +251,8 @@ class Canvas(QWidget):
             p.setPen(QPen(col, 2))
             p.setBrush(QColor(col.red(), col.green(), col.blue(), 90))
             p.drawPolygon(QPolygonF([self.to_view(x, y) for x, y in self._sam_poly]))
+            for ex in self._sam_extra:
+                p.drawPolygon(QPolygonF([self.to_view(x, y) for x, y in ex]))
         for (x, y, lb) in self._sam_pts:
             q = self.to_view(x, y)
             p.setPen(QPen(QColor(255, 255, 255), 2))
@@ -318,6 +377,12 @@ class Canvas(QWidget):
             return None
         nx, ny = -dy / L, dx / L
         hw = abs((m.x() - a.x()) * nx + (m.y() - a.y()) * ny)
+        if self.image is not None:              # половина ширины не должна выводить углы за кадр
+            W, H = self.image.width(), self.image.height()
+            for px, py in ((a.x(), a.y()), (b.x(), b.y())):
+                for comp, pos, lim in ((nx, px, W), (ny, py, H)):
+                    if abs(comp) > 1e-9:
+                        hw = min(hw, max(0.0, min(pos, lim - pos)) / abs(comp))
         return [[a.x() + nx * hw, a.y() + ny * hw], [b.x() + nx * hw, b.y() + ny * hw],
                 [b.x() - nx * hw, b.y() - ny * hw], [a.x() - nx * hw, a.y() - ny * hw]]
 
@@ -344,6 +409,20 @@ class Canvas(QWidget):
         if a.kind in ("box", "pose"):
             x1, y1, x2, y2 = a.bbox()
             return x1 <= ip.x() <= x2 and y1 <= ip.y() <= y2
+        px, py = ip.x(), ip.y()
+        x1 = y1 = float("inf")
+        x2 = y2 = float("-inf")
+        for x, y in a.pts:                                  # быстрый отсев по габариту: QPolygonF строим только для попавших
+            if x < x1:
+                x1 = x
+            if x > x2:
+                x2 = x
+            if y < y1:
+                y1 = y
+            if y > y2:
+                y2 = y
+        if px < x1 or px > x2 or py < y1 or py > y2:
+            return False
         return QPolygonF([QPointF(x, y) for x, y in a.pts]).containsPoint(ip, Qt.OddEvenFill)
 
     def _area(self, a):
@@ -426,6 +505,8 @@ class Canvas(QWidget):
                     self.changed.emit()
                     return
                 self._drag = {"mode": "handle", "idx": h, "undo": True}
+                if a.kind in ("box", "pose") and h < 8:       # рамка на момент нажатия: противоположный край не «прыгает» при развороте
+                    self._drag["box0"] = a.bbox()
                 return
         hit = self._pick(ip)
         self.select(hit.id if hit else None)
@@ -437,8 +518,7 @@ class Canvas(QWidget):
         if e.button() != Qt.LeftButton or not self.image:
             return
         if self.tool == "poly" and len(self._poly) >= 3:
-            self._poly.pop()                      # the press already added this point
-            self._finish_poly()
+            self._finish_poly()                   # Qt шлёт DoubleClick вместо 2-го нажатия: первый щелчок уже добавил вершину
         elif self.tool == "select":
             a = self.selected_ann()
             if a and a.kind == "poly":
@@ -473,13 +553,10 @@ class Canvas(QWidget):
                 a = self.selected_ann()
                 if a:
                     dx, dy = c.x() - d["last"].x(), c.y() - d["last"].y()
-                    xs = [q[0] for q in a.pts]
-                    ys = [q[1] for q in a.pts]
-                    W, H = self.image.width(), self.image.height()
-                    dx = max(-min(xs), min(W - max(xs), dx))
-                    dy = max(-min(ys), min(H - max(ys), dy))
+                    dx, dy = self._clamp_shift(a, dx, dy)
                     if dx or dy:
                         self._push_undo_once(d)
+                        d["dirty"] = True
                         for q in a.pts:
                             q[0] += dx
                             q[1] += dy
@@ -488,13 +565,13 @@ class Canvas(QWidget):
                                 k[0] += dx
                                 k[1] += dy
                         d["last"] = QPointF(d["last"].x() + dx, d["last"].y() + dy)
-                        self.changed.emit()
             elif d["mode"] == "handle":
                 a = self.selected_ann()
                 if a:
                     self._push_undo_once(d)
-                    self._move_handle(a, d["idx"], c)
-                    self.changed.emit()
+                    d["dirty"] = True
+                    self._move_handle(a, d["idx"], c, d.get("box0"))
+                    # changed не шлём на каждое движение (перестройка списков и значков): один раз при отпускании
         elif self.tool == "select":
             a = self.selected_ann()
             if a and self._hit_handle(a, pos) is not None:
@@ -505,12 +582,19 @@ class Canvas(QWidget):
             self.setCursor(Qt.CrossCursor)
         self.update()
 
+    def _before_key(self, token, auto_repeat):
+        """Undo для клавиатурных сдвигов/поворотов: автоповтор удержанной клавиши той же природы - один шаг отмены."""
+        if auto_repeat and self._co == token:
+            return
+        self.beforeChange.emit()
+        self._co = token                      # после emit: слот _reset_co уже сработал
+
     def _push_undo_once(self, d):
         if d.get("undo"):
             d["undo"] = False
             self.beforeChange.emit()
 
-    def _move_handle(self, a: Annotation, idx, c: QPointF):
+    def _move_handle(self, a: Annotation, idx, c: QPointF, box0=None):
         if a.kind == "poly":
             a.pts[idx] = [c.x(), c.y()]
             return
@@ -521,7 +605,7 @@ class Canvas(QWidget):
             k = a.kps[self._hmap[idx - 8]]
             k[0], k[1] = c.x(), c.y()
             return
-        x1, y1, x2, y2 = a.bbox()
+        x1, y1, x2, y2 = box0 or a.bbox()               # box0: рамка в момент нажатия - противоположные края остаются на месте
         if idx in (0, 6, 7):
             x1 = c.x()
         if idx in (2, 3, 4):
@@ -530,7 +614,13 @@ class Canvas(QWidget):
             y1 = c.y()
         if idx in (4, 5, 6):
             y2 = c.y()
-        a.pts = [[min(x1, x2), min(y1, y2)], [max(x1, x2), max(y1, y2)]]
+        nx1, ny1, nx2, ny2 = min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)
+        if a.kind == "pose" and a.kps:
+            eps = 1e-6                                   # рамка позы не должна «отрезать» видимые ключевые точки: такой шаг отклоняем
+            if any(k[2] > 0 and not (nx1 - eps <= k[0] <= nx2 + eps and ny1 - eps <= k[1] <= ny2 + eps) for k in a.kps):
+                self.hint.emit("Рамку позы нельзя сделать меньше её ключевых точек - сначала переместите точки")
+                return
+        a.pts = [[nx1, ny1], [nx2, ny2]]
 
     def _move_obb_corner(self, a: Annotation, idx, c: QPointF):
         """Тянем угол повёрнутой рамки: противоположный угол неподвижен, наклон сохраняется (остаётся прямоугольником)."""
@@ -553,6 +643,20 @@ class Canvas(QWidget):
                 a_k, b_k = rel[0] * ux + rel[1] * uy, rel[0] * vx + rel[1] * vy
                 na, nb = (au, 0.0) if abs(b_k) < abs(a_k) else (0.0, av)
             P[k] = [o[0] + na * ux + nb * vx, o[1] + na * uy + nb * vy]
+        if not self._fits(P):                         # соседние углы вышли за кадр: сжимаем шаг к неподвижному углу (выпуклость: подбор делением)
+            if not self._fits([o]):
+                return
+            lo, hi = 0.0, 1.0
+            for _ in range(14):
+                t = (lo + hi) / 2
+                Q = [[o[0] + (p[0] - o[0]) * t, o[1] + (p[1] - o[1]) * t] for p in P]
+                if self._fits(Q):
+                    lo = t
+                else:
+                    hi = t
+            if lo < 1e-3:
+                return
+            P = [[o[0] + (p[0] - o[0]) * lo, o[1] + (p[1] - o[1]) * lo] for p in P]
         a.pts = P
 
     def mouseReleaseEvent(self, e):
@@ -560,12 +664,16 @@ class Canvas(QWidget):
             self._pan = None
             self.setCursor(Qt.ArrowCursor if self.tool == "select" else Qt.CrossCursor)
             return
-        d, self._drag = self._drag, None
-        if e.button() != Qt.LeftButton or not d:
+        if e.button() != Qt.LeftButton:                    # отпускание средней/правой кнопки не должно обрывать перетаскивание левой
             return
+        d, self._drag = self._drag, None
+        if not d:
+            return
+        if d.get("dirty"):                                 # движение объекта закончено: один сигнал вместо сигнала на каждое движение мыши
+            self.changed.emit()
         if d["mode"] == "obb_axis":
             a, b = self._obb["a"], self._obb["b"]
-            if math.hypot(b.x() - a.x(), b.y() - a.y()) * self.scale >= 6:
+            if math.hypot(b.x() - a.x(), b.y() - a.y()) >= max(3.0, 6.0 / max(self.scale, 1e-6)):
                 self._obb.update(stage=2, m=b)
                 self.hint.emit("Повёрнутая рамка: подвиньте мышь, чтобы задать ширину, и щёлкните. Esc - отмена")
             else:
@@ -573,8 +681,12 @@ class Canvas(QWidget):
         elif d["mode"] == "draw":
             a, b = d["start"], d["cur"]
             x1, y1, x2, y2 = min(a.x(), b.x()), min(a.y(), b.y()), max(a.x(), b.x()), max(a.y(), b.y())
-            if (x2 - x1) * self.scale >= 4 and (y2 - y1) * self.scale >= 4:
+            mn = self._min_px()
+            if (x2 - x1) >= mn and (y2 - y1) >= mn:
                 if self.tool == "pose":
+                    if not self.get_project().keypoints:
+                        self.hint.emit("Сначала задайте ключевые точки: Правка -> Настроить ключевые точки…")
+                        return
                     self._pose_box = (x1, y1, x2, y2)
                     self._pose_hint()
                 elif self.tool == "smart":
@@ -588,8 +700,36 @@ class Canvas(QWidget):
                     self.changed.emit()
         self.update()
 
+    @staticmethod
+    def _poly_area(pts) -> float:
+        return abs(sum(pts[i][0] * pts[(i + 1) % len(pts)][1] - pts[(i + 1) % len(pts)][0] * pts[i][1] for i in range(len(pts)))) / 2
+
+    @staticmethod
+    def _self_intersects(pts) -> bool:
+        """Есть ли у замкнутого полигона пересекающиеся несоседние рёбра (O(n^2), поэтому только для небольших)."""
+        n = len(pts)
+
+        def ccw(a, b, c):
+            return (c[1] - a[1]) * (b[0] - a[0]) - (b[1] - a[1]) * (c[0] - a[0])
+        for i in range(n):
+            a, b = pts[i], pts[(i + 1) % n]
+            for j in range(i + 2, n):
+                if i == 0 and j == n - 1:
+                    continue
+                c, d = pts[j], pts[(j + 1) % n]
+                if ccw(a, b, c) * ccw(a, b, d) < 0 and ccw(c, d, a) * ccw(c, d, b) < 0:
+                    return True
+        return False
+
     def _finish_poly(self):
+        if len(self._poly) >= 3 and self._poly_area(self._poly) < 1.0:          # три точки на одной линии: площади нет, объект бесполезен
+            self.hint.emit("Полигон не создан: точки лежат на одной линии (нулевая площадь)")
+            self._poly = []
+            self.update()
+            return
         if len(self._poly) >= 3:
+            if len(self._poly) <= 300 and self._self_intersects(self._poly):
+                self.hint.emit("Внимание: контур полигона пересекает сам себя - проверьте порядок точек")
             self.beforeChange.emit()
             ann = Annotation(self.cur_class, "poly", [list(q) for q in self._poly])
             self.entry.anns.append(ann)
@@ -602,7 +742,7 @@ class Canvas(QWidget):
     def _finish_obb(self, m):
         cs = self._obb_corners(self._obb["a"], self._obb["b"], m)
         self._obb = None
-        if cs and math.hypot(cs[0][0] - cs[3][0], cs[0][1] - cs[3][1]) * self.scale >= 4:
+        if cs and math.hypot(cs[0][0] - cs[3][0], cs[0][1] - cs[3][1]) >= self._min_px():
             self.beforeChange.emit()
             ann = Annotation(self.cur_class, "obb", cs)
             self.entry.anns.append(ann)
@@ -632,7 +772,7 @@ class Canvas(QWidget):
         names = self.get_project().keypoints
         if self._pose_box is None:
             return
-        kps = [list(k) for k in self._pose_kps][:len(names)] + [[0.0, 0.0, 0]] * max(0, len(names) - len(self._pose_kps))
+        kps = [list(k) for k in self._pose_kps][:len(names)] + [[0.0, 0.0, 0] for _ in range(max(0, len(names) - len(self._pose_kps)))]
         x1, y1, x2, y2 = self._pose_box
         for x, y, v in kps:                      # рамка должна охватывать все видимые точки
             if v > 0:
@@ -691,15 +831,23 @@ class Canvas(QWidget):
             cx = sum(q[0] for q in a.pts) / 4
             cy = sum(q[1] for q in a.pts) / 4
             ca, sa = math.cos(ang), math.sin(ang)
-            self.beforeChange.emit()
-            a.pts = [[cx + (x - cx) * ca - (y - cy) * sa, cy + (x - cx) * sa + (y - cy) * ca] for x, y in a.pts]
+            new = [[cx + (x - cx) * ca - (y - cy) * sa, cy + (x - cx) * sa + (y - cy) * ca] for x, y in a.pts]
+            W, H = self.image.width(), self.image.height()
+            sx = max(0.0, -min(q[0] for q in new)) - max(0.0, max(q[0] for q in new) - W)      # сдвиг, возвращающий углы в кадр
+            sy = max(0.0, -min(q[1] for q in new)) - max(0.0, max(q[1] for q in new) - H)
+            new = [[q[0] + sx, q[1] + sy] for q in new]
+            if not self._fits(new):
+                self.hint.emit("Рамку нельзя повернуть: она вышла бы за границы изображения")
+                return
+            self._before_key(("rot", a.id), e.isAutoRepeat())
+            a.pts = new
             self.changed.emit()
         elif k == Qt.Key_Escape:
             self.cancel_sam()
             self._poly = []
             self._obb = None
             self._pose_box, self._pose_kps = None, []
-            self._drag = None
+            self._end_drag()
             self.select(None)
             self.update()
         elif k == Qt.Key_Backspace and self._poly:
@@ -716,7 +864,10 @@ class Canvas(QWidget):
             a = self.selected_ann()
             dx = {Qt.Key_Left: -1, Qt.Key_Right: 1}.get(k, 0)
             dy = {Qt.Key_Up: -1, Qt.Key_Down: 1}.get(k, 0)
-            self.beforeChange.emit()
+            dx, dy = self._clamp_shift(a, dx, dy)                 # не выводим объект за границы кадра
+            if not (dx or dy):
+                return
+            self._before_key(("nudge", a.id), e.isAutoRepeat())
             for q in a.pts:
                 q[0] += dx
                 q[1] += dy
@@ -727,6 +878,25 @@ class Canvas(QWidget):
             self.changed.emit()
         else:
             super().keyPressEvent(e)
+
+    def _end_drag(self):
+        d, self._drag = self._drag, None
+        if d and d.get("dirty"):                            # объект уже изменён во время перетаскивания: сообщаем об этом один раз
+            self.changed.emit()
+
+    def _reset_input_state(self):
+        self._space = False
+        self._pan = None
+        self._end_drag()
+        self.setCursor(Qt.ArrowCursor if self.tool == "select" else Qt.CrossCursor)
+
+    def focusOutEvent(self, e):                             # Alt-Tab посреди нажатия: не оставляем режим «рука» включённым
+        self._reset_input_state()
+        super().focusOutEvent(e)
+
+    def hideEvent(self, e):
+        self._reset_input_state()
+        super().hideEvent(e)
 
     def keyReleaseEvent(self, e):
         if e.key() == Qt.Key_Space:

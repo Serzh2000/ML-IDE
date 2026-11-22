@@ -5,7 +5,7 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QSize, QStandardPaths, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QSize, QStandardPaths, Qt, QTimer
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QIcon, QImage, QImageReader, QKeySequence,
                            QPixmap, QShortcut)
 from PySide6.QtWidgets import (QApplication, QColorDialog, QComboBox, QDockWidget, QFileDialog, QHBoxLayout,
@@ -37,6 +37,114 @@ from . import icons
 from .imagelist import FILTERS, ImageListModel
 from .. import paths
 from .style import apply_dark
+from . import style
+from .. import i18n
+
+# Раскладка ЙЦУКЕН: та же физическая клавиша. Однобуквенные горячие клавиши иначе не работают при русской раскладке.
+_CYR = dict(zip("QWERTYUIOPASDFGHJKLZXCVBNM", "ЙЦУКЕНГШЩЗФЫВАПРОЛДЯЧСМИТЬ"))
+
+
+def with_cyr(seq: str) -> list:
+    """Сочетание + такое же с русской буквой на той же клавише (если последняя клавиша - латинская буква)."""
+    parts = seq.split("+")
+    last = parts[-1]
+    out = [QKeySequence(seq)]
+    if len(last) == 1 and last.upper() in _CYR:
+        out.append(QKeySequence("+".join(parts[:-1] + [_CYR[last.upper()]])))
+    return out
+
+
+class _EmptyHint(QLabel):
+    """Подсказка поверх пустого списка (пустое состояние): скрывается, когда в списке появляются строки."""
+
+    def __init__(self, view, text_fn):
+        super().__init__(view.viewport())
+        self.view, self.text_fn = view, text_fn
+        self.setWordWrap(True)
+        self.setAlignment(Qt.AlignCenter)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setStyleSheet(f"color:{style.MUTED};background:transparent;padding:12px;")
+        view.viewport().installEventFilter(self)
+        m = view.model()
+        for sig in (m.rowsInserted, m.rowsRemoved, m.modelReset, m.layoutChanged):
+            sig.connect(self.refresh)
+        self.refresh()
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Resize:
+            self.setGeometry(self.view.viewport().rect())
+        return False
+
+    def refresh(self, *_):
+        self.setText(self.text_fn())
+        self.setGeometry(self.view.viewport().rect())
+        self.setVisible(self.view.model().rowCount() == 0)
+
+
+class _LetterTypeAhead(QObject):
+    """В списках буквы идут в поиск по первой букве, а не в однобуквенные горячие клавиши окна (A/D/R...)."""
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.ShortcutOverride and not (ev.modifiers() & (Qt.ControlModifier | Qt.AltModifier)):
+            t = ev.text()
+            if t and t.isalpha():
+                ev.accept()
+                return True
+        return False
+from . import style
+from .. import i18n
+
+# Раскладка ЙЦУКЕН: та же физическая клавиша. Однобуквенные горячие клавиши иначе не работают при русской раскладке.
+_CYR = dict(zip("QWERTYUIOPASDFGHJKLZXCVBNM", "ЙЦУКЕНГШЩЗФЫВАПРОЛДЯЧСМИТЬ"))
+
+
+def with_cyr(seq: str) -> list:
+    """Сочетание + такое же с русской буквой на той же клавише (если последняя клавиша - латинская буква)."""
+    parts = seq.split("+")
+    last = parts[-1]
+    out = [QKeySequence(seq)]
+    if len(last) == 1 and last.upper() in _CYR:
+        out.append(QKeySequence("+".join(parts[:-1] + [_CYR[last.upper()]])))
+    return out
+
+
+class _EmptyHint(QLabel):
+    """Подсказка поверх пустого списка (пустое состояние): скрывается, когда в списке появляются строки."""
+
+    def __init__(self, view, text_fn):
+        super().__init__(view.viewport())
+        self.view, self.text_fn = view, text_fn
+        self.setWordWrap(True)
+        self.setAlignment(Qt.AlignCenter)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setStyleSheet(f"color:{style.MUTED};background:transparent;padding:12px;")
+        view.viewport().installEventFilter(self)
+        m = view.model()
+        for sig in (m.rowsInserted, m.rowsRemoved, m.modelReset, m.layoutChanged):
+            sig.connect(self.refresh)
+        self.refresh()
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Resize:
+            self.setGeometry(self.view.viewport().rect())
+        return False
+
+    def refresh(self, *_):
+        self.setText(self.text_fn())
+        self.setGeometry(self.view.viewport().rect())
+        self.setVisible(self.view.model().rowCount() == 0)
+
+
+class _LetterTypeAhead(QObject):
+    """В списках буквы идут в поиск по первой букве, а не в однобуквенные горячие клавиши окна (A/D/R...)."""
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.ShortcutOverride and not (ev.modifiers() & (Qt.ControlModifier | Qt.AltModifier)):
+            t = ev.text()
+            if t and t.isalpha():
+                ev.accept()
+                return True
+        return False
 
 SHORTCUTS_HTML = """
 <h3>Мышь</h3>
@@ -91,6 +199,7 @@ class MainWindow(QMainWindow):
         self.welcome.openRecent.connect(self._open_recent)
         self.setAcceptDrops(True)
         self._build_docks()
+        self._shrink_docks()
         self._build_actions()
         self.canvas.beforeChange.connect(self.push_undo)
         self.canvas.changed.connect(self.on_changed)
@@ -110,8 +219,10 @@ class MainWindow(QMainWindow):
         self.autosave = QTimer(self)
         self.autosave.timeout.connect(self._autosave)
         self.autosave.start(30000)
+        self._ux_setup()
         self.refresh_all()
         self.set_tool("box")
+        self._restore_window()
 
     # ================================================================ UI construction
     def showEvent(self, e):
@@ -119,6 +230,104 @@ class MainWindow(QMainWindow):
         if not getattr(self, "_docks_sized", False):
             self._docks_sized = True
             QTimer.singleShot(0, self._fix_docks)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit_toolbar()
+
+    def _fit_toolbar(self):
+        """Узкое окно / длинные английские подписи: панель действий переходит на одни значки (подсказки остаются), а не прячет кнопки."""
+        tb = getattr(self, "toolbar", None)
+        if tb is None:
+            return
+        icon_only = (self.a_prev, self.a_next, self.a_review, self.a_ref)
+
+        def apply(style_):
+            tb.setToolButtonStyle(style_)
+            for a in icon_only:
+                btn = tb.widgetForAction(a)
+                if btn is not None:
+                    btn.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        if getattr(self, "_tb_text_w", None) is None:
+            apply(Qt.ToolButtonTextBesideIcon)
+            self._tb_text_w = sum(b.sizeHint().width() + tb.layout().spacing() for a in tb.actions()
+                                  if (b := tb.widgetForAction(a)) is not None and a.isVisible()) + 40
+        want = Qt.ToolButtonTextBesideIcon if self._tb_text_w <= tb.width() else Qt.ToolButtonIconOnly
+        if tb.toolButtonStyle() != want:
+            apply(want)
+
+    def _ux_setup(self):
+        """Доступность: имена виджетов, порядок Tab, подсказки в пустых списках, буквы в списках не крадутся горячими клавишами."""
+        T = i18n.T
+        for w, nm in ((self.img_list, "Список изображений"), (self.cls_list, "Список классов"), (self.ann_list, "Объекты на изображении"),
+                      (self.img_filter, "Фильтр изображений"), (self.canvas, "Холст разметки")):
+            w.setAccessibleName(T(nm))
+        self.cls_list.setToolTip(T("Двойной щелчок - переименовать. Классы 1-9: клавиши 1-9; с 10-го: две цифры подряд (например 1, затем 2 - класс 12)"))
+        if self.canvas.focusPolicy() == Qt.NoFocus:
+            self.canvas.setFocusPolicy(Qt.StrongFocus)
+        self.setTabOrder(self.img_filter, self.img_list)
+        self.setTabOrder(self.img_list, self.canvas)
+        self.setTabOrder(self.canvas, self.cls_list)
+        self.setTabOrder(self.cls_list, self.ann_list)
+        for tbar in (self.tools_bar, self.toolbar):                 # кнопки только со значком: имя для чтения с экрана
+            for a in tbar.actions():
+                btn = tbar.widgetForAction(a)
+                if btn is not None and a.text():
+                    btn.setAccessibleName(a.text().replace("&", ""))
+        self._ta_filter = _LetterTypeAhead(self)
+        for v in (self.img_list, self.cls_list, self.ann_list):
+            v.installEventFilter(self._ta_filter)
+        self._hints = [
+            _EmptyHint(self.img_list, lambda: T("Нет изображений.\nИмпортируйте файлы или перетащите их в окно") if not self.project.images
+                       else T("В этом фильтре нет изображений")),
+            _EmptyHint(self.cls_list, lambda: T("Классов пока нет.\nНажмите «Класс», чтобы добавить")),
+            _EmptyHint(self.ann_list, lambda: T("На этом изображении нет объектов.\nНарисуйте рамку (W) или примите подсказки (Y)")),
+        ]
+
+    def _restore_window(self):
+        """Геометрия и расположение панелей из прошлого сеанса; если монитор пропал - размер по умолчанию."""
+        from PySide6.QtGui import QGuiApplication
+        try:
+            st = settings.get()
+            geo, state = st.value("window/geometry"), st.value("window/state")
+            if geo is None or not self.restoreGeometry(geo):
+                return
+            if state is not None:
+                self.restoreState(state)
+            fg = self.frameGeometry()
+            ok = any(s.availableGeometry().intersected(fg).width() >= 120 and s.availableGeometry().intersected(fg).height() >= 60
+                     for s in QGuiApplication.screens())
+            if not ok:                                                # окно оказалось вне всех экранов
+                scr = QApplication.primaryScreen().availableGeometry()
+                self.showNormal()
+                self.resize(min(1400, int(scr.width() * 0.94)), min(860, int(scr.height() * 0.92)))
+                self.move(scr.center() - self.rect().center())
+            else:
+                self._docks_sized = True
+        except Exception:  # noqa
+            pass
+
+    def _save_window(self):
+        try:
+            st = settings.get()
+            st.setValue("window/geometry", self.saveGeometry())
+            st.setValue("window/state", self.saveState())
+        except Exception:  # noqa
+            pass
+
+    def _shrink_docks(self):
+        """Минимальная ширина панелей не диктуется длиной подписей кнопок: окно можно сузить до ~900 px (маленький экран / масштаб 150%)."""
+        from PySide6.QtWidgets import QAbstractItemView, QSizePolicy
+        for d in (self.dock_images, self.dock_classes, self.dock_objects):
+            for b in d.findChildren(QPushButton):
+                b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+                b.setMinimumWidth(32)
+            for c in d.findChildren(QComboBox):
+                c.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+                c.setMinimumContentsLength(8)
+            for lw in d.findChildren(QAbstractItemView):                  # содержимое списков не должно менять ширину панели (холст «ехал» при добавлении объекта)
+                lw.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+                lw.setMinimumWidth(60)
 
     def _fix_docks(self):
         self.resizeDocks([self.dock_images, self.dock_classes], [270, 300], Qt.Horizontal)
@@ -213,7 +422,7 @@ class MainWindow(QMainWindow):
     def _act(self, text, slot, shortcut=None, checkable=False, tip=None):
         a = QAction(text, self)
         if shortcut:
-            a.setShortcut(QKeySequence(shortcut))
+            a.setShortcuts(with_cyr(shortcut))
         a.setCheckable(checkable)
         if tip:
             a.setToolTip(tip)
@@ -233,13 +442,15 @@ class MainWindow(QMainWindow):
         self.a_export = A("Экспорт датасета…", self.export, "Ctrl+E")
         self.a_undo = A("Отменить", self.undo, "Ctrl+Z")
         self.a_redo = A("Повторить", self.redo, "Ctrl+Shift+Z")
-        self.a_redo.setShortcuts([QKeySequence("Ctrl+Shift+Z"), QKeySequence("Ctrl+Y")])         # Ctrl+Y - привычное в Windows
+        self.a_redo.setShortcuts(with_cyr("Ctrl+Shift+Z") + with_cyr("Ctrl+Y"))         # Ctrl+Y - привычное в Windows
         self.a_del = A("Удалить выбранное", lambda: self.canvas.delete_selected(), "Delete")
         self.a_copyprev = A("Копировать разметку с предыдущего изображения", self.copy_prev, "Ctrl+D")
         self.a_accept = A("Принять подсказки на этом изображении", self.accept_suggestions, "Y")
         self.a_review = A("Отметить проверенным и дальше", self.mark_reviewed_next, "R")
         self.a_prev = A("Назад", lambda: self.step(-1), "A")
         self.a_next = A("Вперёд", lambda: self.step(1), "D")
+        self.extra_shortcuts = [("Назад", "PgUp"), ("Вперёд", "PgDown")]       # для окна «Горячие клавиши»
+        self.extra_shortcuts = [("Назад", "PgUp"), ("Вперёд", "PgDown")]       # для окна «Горячие клавиши»
         QShortcut(QKeySequence("PgUp"), self, activated=lambda: self.step(-1))
         QShortcut(QKeySequence("PgDown"), self, activated=lambda: self.step(1))
         self.a_fit = A("Вписать в окно", lambda: self.canvas.fit(), "F")
@@ -318,8 +529,14 @@ class MainWindow(QMainWindow):
             grp.addAction(a)
             self.tool_actions[key] = a
 
-        for i in range(9):
-            QShortcut(QKeySequence(str(i + 1)), self, activated=lambda i=i: self.pick_class(i))
+        # цифры: 1-9 - класс; при 10+ классах две цифры подряд (быстрее 0.6 с) - класс с двузначным номером
+        self._digit = None
+        self._digit_timer = QTimer(self)
+        self._digit_timer.setSingleShot(True)
+        self._digit_timer.timeout.connect(self._digit_commit)
+        for d in range(10):
+            QShortcut(QKeySequence(str(d)), self, activated=lambda d=d: self.class_digit(d))
+        self.extra_shortcuts.append(("Выбрать класс (с 10-го: две цифры подряд)", "1 - 9"))
 
         mb = self.menuBar()
         m = mb.addMenu("&Файл")
@@ -370,6 +587,7 @@ class MainWindow(QMainWindow):
 
         tb = QToolBar("Действия")
         self.toolbar = tb
+        tb.setObjectName("actionsBar")
         tb.setMovable(False)
         tb.setIconSize(QSize(18, 18))
         tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
@@ -428,7 +646,7 @@ class MainWindow(QMainWindow):
         cnt.update(e.tag for e in self.project.images if e.tag is not None)          # классификация: класс кадра
         for i, c in enumerate(self.project.classes):
             counts = cnt.get(i, 0)
-            it = QListWidgetItem(color_icon(c["color"]), f"{i + 1 if i < 9 else '·'}  {c['name']}   ({counts})")
+            it = QListWidgetItem(color_icon(c["color"]), f"{i + 1}  {c['name']}   ({counts})")
             self.cls_list.addItem(it)
         self.cls_list.setCurrentRow(min(max(row, 0), self.cls_list.count() - 1) if self.cls_list.count() else -1)
         self.cls_list.blockSignals(False)
@@ -441,7 +659,7 @@ class MainWindow(QMainWindow):
         e = self.entry
         sel_row = -1
         if e:
-            for r, a in enumerate(e.anns):
+            for r, a in enumerate(e.anns[:1500]):
                 nm = self.project.classes[a.cls]["name"] if a.cls < len(self.project.classes) else f"#{a.cls}"
                 col = self.project.classes[a.cls]["color"] if a.cls < len(self.project.classes) else "#888"
                 kind_icon = {"box": "box", "poly": "polygon", "obb": "obb", "pose": "pose"}.get(a.kind, "box")
@@ -464,13 +682,28 @@ class MainWindow(QMainWindow):
             self.canvas.set_entry(None, None)
             self.refresh_anns()
             return
-        if i != self.idx and self.project.path and self.project.dirty:
-            self._autosave()
+        if i != self.idx and self.project.path and self.project.dirty and not getattr(self, "_as_pending", False):
+            self._as_pending = True                          # запись откладывается: на медленном диске листание не должно тормозить
+            def _flush():
+                self._as_pending = False
+                self._autosave()
+            QTimer.singleShot(2500, _flush)
         self.idx = i
         e = self.entry
         rd = QImageReader(e.path)
         rd.setAutoTransform(True)
         img = rd.read()
+        if not img.isNull() and not e.path.lower().endswith((".jpg", ".jpeg", ".tif", ".tiff")) and imgio.exif_orientation(e.path) in (2, 3, 4, 5, 6, 7, 8):
+            try:                                            # Qt поворачивает по EXIF только JPEG/TIFF; метки и экспорт считаются по повёрнутому кадру
+                import cv2
+                bgr = imgio.imread(e.path)
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                hh, ww = rgb.shape[:2]
+                img = QImage(rgb.data, ww, hh, 3 * ww, QImage.Format_RGB888).copy()
+            except Exception:  # noqa
+                pass
+        if not img.isNull() and (img.width(), img.height()) != (e.w, e.h):
+            self._size_changed(e, img.width(), img.height())
         if img.isNull():
             self.statusBar().showMessage(f"Не удалось прочитать {e.path}", 5000)
             self.canvas.set_entry(None, None)
@@ -486,6 +719,21 @@ class MainWindow(QMainWindow):
             self.img_list.setCurrentIndex(self.img_model.index(row))
             sm.blockSignals(False)
         self.canvas.setFocus()
+
+    def _size_changed(self, e, w, h):
+        """Файл заменили или изменили после разметки: размеры в проекте устарели."""
+        if e.w and e.h and abs((w / h) - (e.w / e.h)) <= 0.01 * (e.w / e.h):
+            sx, sy = w / e.w, h / e.h                       # тот же кадр в другом масштабе: масштабируем разметку
+            for a in e.anns:
+                a.pts = [[x * sx, y * sy] for x, y in a.pts]
+                if a.kps:
+                    a.kps = [[k[0] * sx, k[1] * sy, *k[2:]] for k in a.kps]
+            self.statusBar().showMessage(f"Размер файла изменился ({e.w}x{e.h} -> {w}x{h}): разметка пересчитана", 8000)
+        else:
+            self.statusBar().showMessage(f"Внимание: размер файла ({w}x{h}) не совпадает с записанным в проекте ({e.w}x{e.h}); "
+                                         "разметка могла сместиться", 12000)
+        e.w, e.h = w, h
+        self.project.dirty = True
 
     def step(self, d):
         n = len(self.project.images)
@@ -516,6 +764,50 @@ class MainWindow(QMainWindow):
 
     def _on_class_row(self, row):
         self.canvas.cur_class = max(0, row)
+
+    def class_digit(self, d):
+        n = len(self.project.classes)
+        if self._digit is not None:                                  # вторая цифра двузначного номера
+            num = self._digit * 10 + d
+            self._digit_timer.stop()
+            self._digit = None
+            if 1 <= num <= n:
+                self.pick_class(num - 1)
+                return
+        if d == 0:
+            return
+        if n >= d * 10:                                              # возможен класс d0..d9: ждём вторую цифру
+            self._digit = d
+            self._digit_timer.start(600)
+        else:
+            self.pick_class(d - 1)
+
+    def _digit_commit(self):
+        d, self._digit = self._digit, None
+        if d:
+            self.pick_class(d - 1)
+
+    def class_digit(self, d):
+        n = len(self.project.classes)
+        if self._digit is not None:                                  # вторая цифра двузначного номера
+            num = self._digit * 10 + d
+            self._digit_timer.stop()
+            self._digit = None
+            if 1 <= num <= n:
+                self.pick_class(num - 1)
+                return
+        if d == 0:
+            return
+        if n >= d * 10:                                              # возможен класс d0..d9: ждём вторую цифру
+            self._digit = d
+            self._digit_timer.start(600)
+        else:
+            self.pick_class(d - 1)
+
+    def _digit_commit(self):
+        d, self._digit = self._digit, None
+        if d:
+            self.pick_class(d - 1)
 
     def pick_class(self, i):
         if i >= len(self.project.classes):
@@ -648,8 +940,23 @@ class MainWindow(QMainWindow):
         e = self.entry
         if not e:
             return
-        self.undo_stack.setdefault(e.path, []).append(e.snapshot())
-        del self.undo_stack[e.path][:-100]
+        st = self.undo_stack.setdefault(e.path, [])
+        st.append(e.snapshot())
+        del st[:-100]
+        # память: ограничиваем и число шагов, и суммарное число объектов во всех снимках (старые шаги выбрасываем)
+        cost = sum(len(s["anns"]) + 1 if isinstance(s, dict) else len(s) + 1 for s in st)
+        while len(st) > 1 and cost > 20000:
+            old = st.pop(0)
+            cost -= (len(old["anns"]) if isinstance(old, dict) else len(old)) + 1
+        costs = self.__dict__.setdefault("_undo_cost", {})
+        costs[e.path] = cost
+        if sum(costs.values()) > 300000:                       # общий предел по всем кадрам: сбрасываем историю самых старых кадров
+            for p in [p for p in list(self.undo_stack) if p != e.path]:
+                self.undo_stack.pop(p, None)
+                self.redo_stack.pop(p, None)
+                costs.pop(p, None)
+                if sum(costs.values()) <= 200000:
+                    break
         self.redo_stack[e.path] = []
 
     def undo(self):
@@ -690,46 +997,99 @@ class MainWindow(QMainWindow):
             return
         prev = self.project.images[self.idx - 1]
         src = [a for a in prev.anns if not a.suggested]
-        if not src:
+        if not src and prev.tag is None:
             self.statusBar().showMessage("На предыдущем изображении нет разметки", 3000)
             return
+        if not (prev.w and prev.h and e.w and e.h):
+            self.statusBar().showMessage("Размеры изображения неизвестны: копирование разметки невозможно", 4000)
+            return
+        same_ar = abs(prev.w / prev.h - e.w / e.h) < 0.01 * (e.w / e.h)
+        skipped = 0
         self.push_undo()
         for a in src:
+            if a.kind == "obb" and not same_ar:               # неравномерное масштабирование ломает прямоугольность повёрнутой рамки
+                skipped += 1
+                continue
             pts = [[x / prev.w * e.w, y / prev.h * e.h] for x, y in a.pts]
-            e.anns.append(Annotation(a.cls, a.kind, pts))
+            kps = [[k[0] / prev.w * e.w, k[1] / prev.h * e.h, *k[2:]] for k in a.kps] if a.kps else None
+            e.anns.append(Annotation(a.cls, a.kind, pts, kps=kps))
+        if skipped:
+            self.statusBar().showMessage(f"Повёрнутых рамок пропущено: {skipped} (у кадров разные пропорции)", 6000)
+        if prev.tag is not None and e.tag is None:                      # класс кадра переносится тоже
+            e.tag = prev.tag
         self.on_changed()
 
     def on_sam_points(self, pts):
         e = self.entry
         if not e or not pts:
             return
-        if self._sam is None:
-            if not ensure_sam(self):
-                self.canvas.cancel_sam()
-                return
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            try:
-                self._sam = sam_mod.SamModel()
-            finally:
-                QApplication.restoreOverrideCursor()
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            if self._cv_cache[0] != e.path:
-                self._cv_cache = (e.path, imgio.imread(e.path))
-            self._sam.set_image(self._cv_cache[1], key=e.path)
-            mask, iou = self._sam.predict(pts)
-        except Exception as ex:  # noqa
-            QApplication.restoreOverrideCursor()
-            QMessageBox.warning(self, "Разметка по клику", f"{type(ex).__name__}: {ex}")
+        w = getattr(self, "_sam_worker", None)
+        if w is not None:                                   # предыдущий расчёт ещё идёт: запоминаем последние точки, запустим после него
+            self._sam_pending = list(pts)
+            return
+        if self._sam is None and not ensure_sam(self):
             self.canvas.cancel_sam()
             return
-        finally:
+        cached = None
+        if self._cv_cache[0] == e.path and getattr(self, "_cv_key", None) == sam_mod.image_key(e.path):
+            cached = self._cv_cache[1]
+        w = sam_mod.SamWorker(self._sam, e.path, cached, pts)
+        self._sam_worker = w
+        self._sam_pending = None
+        w.done.connect(lambda r, w=w: self._on_sam_done(w, r))
+        w.failed.connect(lambda m, w=w: self._on_sam_failed(w, m))
+        w.finished.connect(lambda w=w: self._on_sam_finished(w))
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        self._sam_cursor = True
+        self.statusBar().showMessage("Разметка по клику: считаю контур...", 0)
+        app = QApplication.instance()
+        if app is not None and not getattr(self, "_sam_quit_hooked", False):
+            self._sam_quit_hooked = True
+            app.aboutToQuit.connect(lambda: getattr(self, "_sam_worker", None) and self._sam_worker.wait(15000))
+        w.start()
+
+    def _sam_release(self, w):
+        if getattr(self, "_sam_cursor", False):
+            self._sam_cursor = False
             QApplication.restoreOverrideCursor()
-        poly = sam_mod.mask_to_polygon(mask)
-        self.canvas.set_sam_preview(poly)
+
+    def _sam_stale(self, w):
+        """Результат устарел, если пользователь сменил кадр/инструмент или отменил разметку."""
+        return (self.entry is None or self.entry.path != w.path or self.canvas.tool != "sam"
+                or not self.canvas._sam_pts)
+
+    def _on_sam_done(self, w, r):
+        self._sam_release(w)
+        if r.get("model") is not None:
+            self._sam = r["model"]
+        if r.get("img") is not None and r["key"] == sam_mod.image_key(r["path"]):
+            self._cv_cache = (r["path"], r["img"])
+            self._cv_key = r["key"]
+        if self._sam_stale(w) or getattr(self, "_sam_pending", None):
+            return                                           # устаревший результат отбрасываем; ожидающий клик запустится в _on_sam_finished
+        polys = sam_mod.mask_to_polygons(r["mask"])
+        poly = polys[0] if polys else None
+        self.canvas.set_sam_preview(poly, polys[1:])
+        extra = f" (частей: {len(polys)})" if len(polys) > 1 else ""
         self.statusBar().showMessage(
-            ("Контур найден" if poly else "Контур не найден - кликните по объекту") +
+            ("Контур найден" + extra if poly else "Контур не найден - кликните по объекту") +
             ". Enter - принять полигон, Shift+Enter - принять рамку, Ctrl+клик - исключить область, Backspace - убрать точку, Esc - отмена", 12000)
+
+    def _on_sam_failed(self, w, msg):
+        self._sam_release(w)
+        if self._sam_stale(w):
+            return
+        self.canvas.cancel_sam()
+        QMessageBox.warning(self, "Разметка по клику", msg)
+
+    def _on_sam_finished(self, w):
+        self._sam_release(w)
+        if getattr(self, "_sam_worker", None) is w:
+            self._sam_worker = None
+        w.deleteLater()
+        pend, self._sam_pending = getattr(self, "_sam_pending", None), None
+        if pend and self.entry is not None and self.canvas.tool == "sam" and self.canvas._sam_pts:
+            self.on_sam_points(list(self.canvas._sam_pts))
 
     def on_smart_box(self, x1, y1, x2, y2):
         e = self.entry
@@ -751,7 +1111,7 @@ class MainWindow(QMainWindow):
     # ================================================================ import
     def import_images(self):
         files, _ = QFileDialog.getOpenFileNames(self, "Импорт изображений", "",
-                                                "Изображения (*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff)")
+                                                f"Изображения ({imgio.dialog_filter()})")
         if files:
             self._add_paths(files)
 
@@ -800,6 +1160,11 @@ class MainWindow(QMainWindow):
         dlg.close()
         n = self.project.add_prepared(worker.entries)
         new = list(worker.entries)
+        skipped = getattr(self.project, "last_skipped", [])
+        if skipped:
+            QMessageBox.information(self, "Часть файлов пропущена",
+                                    f"Не удалось прочитать файлов: {len(skipped)} (повреждены или формат не поддерживается). Например: " +
+                                    ", ".join(Path(p).name for p, _r in skipped[:5]))
         if worker.n_files and not n and not worker.cancel:
             self.statusBar().showMessage("Новых изображений не добавлено: файлы уже в проекте или не читаются", 6000)
         self.undo_stack.clear()
@@ -873,24 +1238,50 @@ class MainWindow(QMainWindow):
 
     # ---- crash recovery for projects that were never saved to a file
     @staticmethod
-    def _recovery_path() -> Path:
-        return Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)) / "recovery.mlide.json"
+    def _recovery_dir() -> Path:
+        return Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation))
+
+    def _recovery_path(self) -> Path:
+        """У каждого запущенного окна своя копия (по номеру процесса): два окна не затирают копии друг друга."""
+        return self._recovery_dir() / f"recovery_{os.getpid()}.mlide.json"
 
     def _clear_recovery(self):
         try:
             self._recovery_path().unlink()
         except OSError:
             pass
+        lk = getattr(self, "_rec_lock", None)
+        if lk is not None:
+            lk.unlock()
+            self._rec_lock = None
+
+    def _find_orphan_recovery(self):
+        """Копия, оставшаяся от закрытого аварийно окна (её владелец уже не работает)."""
+        from PySide6.QtCore import QLockFile
+        d = self._recovery_dir()
+        if not d.exists():
+            return None
+        for rp in sorted(d.glob("recovery*.mlide.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+            if rp == self._recovery_path():
+                continue
+            lk = QLockFile(str(rp) + ".lock")
+            if lk.tryLock(0):                                  # блокировка свободна - владелец не работает
+                lk.unlock()
+                return rp
+        return None
 
     def offer_recovery(self) -> bool:
         """At start-up: restore an unsaved project left behind by a crash. True if restored."""
-        rp = self._recovery_path()
-        if not rp.exists():
+        rp = self._find_orphan_recovery()
+        if rp is None:
             return False
         r = QMessageBox.question(self, "Восстановление", "Найдена автосохранённая копия несохранённого проекта "
                                  "(программа была закрыта некорректно). Восстановить её?")
         if r != QMessageBox.Yes:
-            self._clear_recovery()
+            try:
+                rp.unlink()
+            except OSError:
+                pass
             return False
         try:
             pr = Project.load(rp)
@@ -934,11 +1325,30 @@ class MainWindow(QMainWindow):
         if p:
             self._open_path(p)
 
+    def _lock_project(self, path: Path) -> bool:
+        """Один проект - одно окно: два окна на одном файле перезаписывали бы автосохранением разметку друг друга."""
+        from PySide6.QtCore import QLockFile
+        old = getattr(self, "_proj_lock", None)
+        lk = QLockFile(str(path) + ".lock")
+        lk.setStaleLockTime(60000)
+        if not lk.tryLock(100):
+            if QMessageBox.question(self, "Проект уже открыт",
+                                    "Этот проект уже открыт в другом окне ML IDE. Если открыть его и здесь, автосохранение одного окна "
+                                    "перезапишет разметку другого. Открыть всё равно?") != QMessageBox.Yes:
+                return False
+            lk = None
+        if old is not None:
+            old.unlock()
+        self._proj_lock = lk
+        return True
+
     def _open_path(self, p):
         try:
             newp = Project.load(p)
         except Exception as ex:  # noqa
             QMessageBox.critical(self, "Открыть проект", f"{type(ex).__name__}: {ex}")
+            return False
+        if not self._lock_project(Path(p)):
             return False
         self._close_unique()
         self.project = newp
@@ -1011,6 +1421,10 @@ class MainWindow(QMainWindow):
             elif self.project.images:           # never saved: keep a recovery copy in the app data folder
                 rp = self._recovery_path()
                 rp.parent.mkdir(parents=True, exist_ok=True)
+                if getattr(self, "_rec_lock", None) is None:     # пока окно живо, копия «занята» им
+                    from PySide6.QtCore import QLockFile
+                    self._rec_lock = QLockFile(str(rp) + ".lock")
+                    self._rec_lock.tryLock(0)
                 self.project.write_to(rp)
         except Exception as ex:  # noqa
             self.statusBar().showMessage(f"Автосохранение не удалось: {type(ex).__name__}: {ex}", 15000)
@@ -1024,6 +1438,7 @@ class MainWindow(QMainWindow):
             if QMessageBox.question(self, "Идёт обучение", "Обучение ещё идёт. Остановить его и выйти?") != QMessageBox.Yes:
                 return
             td.stop(wait=True)
+        self._save_window()
         e.accept()
 
     # ================================================================ dialogs
@@ -1398,8 +1813,19 @@ class MainWindow(QMainWindow):
         self.train_dlg.show()
         self.train_dlg.raise_()
 
+    def shortcut_registry(self):
+        """[(название, сочетание)] из реальных QAction окна и дополнительных QShortcut (русские дубликаты букв не показываются)."""
+        out = []
+        for a in self.actions():
+            keys = [k.toString(QKeySequence.NativeText) for k in a.shortcuts() if k.toString().isascii()]
+            if keys and a.text():
+                out.append((a.text().replace("&", ""), " / ".join(keys)))
+        out += [(t, k) for t, k in getattr(self, "extra_shortcuts", [])]
+        return out
+
     def show_help(self):
-        QMessageBox.information(self, "Shortcuts", SHORTCUTS_HTML)
+        from .shortcuts_dialog import ShortcutsDialog
+        self._show_unique("shortcuts", lambda: ShortcutsDialog(self.shortcut_registry(), SHORTCUTS_HTML, self))
 
 
 def install_translations(app):
@@ -1569,6 +1995,12 @@ def run(argv):
     winflags.install()
     app = QApplication(sys.argv[:1])
     app.setApplicationName("ML IDE")
+    from PySide6.QtGui import QImageReader as _QIR
+    try:
+        _QIR.setAllocationLimit(0)                          # кадры больше 64 Мп (лимит Qt 256 МБ) тоже открываются
+    except Exception:  # noqa
+        pass
+    winflags.install_app_filters(app)
     app.aboutToQuit.connect(winflags.wait_threads)
     if i18n.lang() == "ru":
         install_translations(app)

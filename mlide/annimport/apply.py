@@ -81,7 +81,7 @@ def apply_parsed(project: Project, parsed: Parsed, resolver: ImageResolver, opt:
             continue
         if st == "ambiguous":
             rep.ambiguous.append(rec.ref)
-        full = str(Path(path).resolve())                        # как хранит проект: полный путь (короткие имена 8.3 раскрываются)
+        full = imgio.canon_path(path)                           # как хранит проект (короткие имена 8.3 раскрываются, диски subst остаются)
         key = os.path.normcase(full)
         existing = index.get(key)
         if existing is None:

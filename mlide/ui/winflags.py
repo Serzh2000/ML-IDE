@@ -125,3 +125,30 @@ def _install_recolor():
         a = tuple(style.recolor(x) if isinstance(x, str) else x for x in a)
         init(self, *a, **k)
     QLabel.__init__ = label_init
+
+
+class _SpinKeyFilter(QObject):
+    """В русской локали числовое поле принимало только запятую: «0.25» не вводилось. Теперь точка и запятая равнозначны."""
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.KeyPress:
+            from PySide6.QtGui import QKeyEvent
+            from PySide6.QtWidgets import QDoubleSpinBox, QLineEdit
+            par = obj.parent() if isinstance(obj, QLineEdit) else None
+            if isinstance(par, QDoubleSpinBox):
+                t = ev.text()
+                dp = par.locale().decimalPoint()
+                if t in (".", ",") and t != dp:
+                    key = Qt.Key_Comma if dp == "," else Qt.Key_Period
+                    QApplication.sendEvent(obj, QKeyEvent(QEvent.KeyPress, key, ev.modifiers(), dp))
+                    return True
+        return False
+
+
+_SPIN_FILTER = None
+
+
+def install_app_filters(app):
+    global _SPIN_FILTER
+    _SPIN_FILTER = _SpinKeyFilter(app)
+    app.installEventFilter(_SPIN_FILTER)

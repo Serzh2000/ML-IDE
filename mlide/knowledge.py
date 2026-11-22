@@ -280,7 +280,12 @@ def analyze(project):
 
     # --- размер объектов
     imgsz = 640
-    if small_frac > 0.5 or med < 20:
+    is_cls = not sides and any(e.tag is not None for e in lab)       # классификация: объектов нет, класс - у всего кадра
+    if is_cls:
+        imgsz = 224
+        adv.append(Advice("info", "Классификация: размер входа 224", "Модели -cls обучаются на кадрах 224x224 (весь кадр - один "
+                          "пример), крупнее нужно только для мелких деталей. Размер объектов и фон здесь не анализируются."))
+    elif small_frac > 0.5 or med < 20:
         imgsz = 1280 if med < 10 else 960
         adv.append(Advice("warn", "Много мелких объектов",
                           f"Медианный объект ≈ {med:.0f} px при imgsz 640 ({100 * small_frac:.0f}% меньше 16 px). "
@@ -318,7 +323,10 @@ def analyze(project):
         adv.append(Advice("info", "Ни одно изображение не отмечено проверенным",
                           "Используйте R, чтобы отмечать просмотренные. В экспорте можно оставить только проверенные."))
     unl = len(project.images) - n
-    if unl:
+    if unl and is_cls:
+        adv.append(Advice("info", f"Есть кадры без класса ({unl})", "В классификации у каждого кадра должен быть класс - "
+                          "кадры без него в экспорт не попадут."))
+    elif unl:
         adv.append(Advice("info", f"Есть неразмеченные изображения ({unl})",
                           "Если на них точно нет объектов - можно добавить как фон (опция в экспорте, до ~10% датасета). "
                           "Если объекты есть - разметьте, иначе модель научится их игнорировать."))
@@ -341,7 +349,8 @@ def analyze(project):
         "train_pct": 80 if n < 300 else 70, "val_pct": 20, "test_pct": 0 if n < 300 else 10,
         "online_aug": True,
         # на малых данных дообучаем бережно: замораживаем backbone и берём небольшой шаг
-        "freeze": 10 if n < 300 else 0, "lr0": 0.001 if n < 300 else 0.0, "patience": 30 if n < 300 else 100,
+        "freeze": 10 if (n < 300 and not is_cls) else 0, "lr0": 0.001 if (n < 300 and not is_cls) else 0.0,
+        "patience": 30 if n < 300 else 100,
     }
     why = (f"Модель <b>{size}</b> (данных {n}{'' if gpu else ', нет GPU'}), эпох <b>{epochs}</b>, imgsz <b>{imgsz}</b>, "
            f"аугментация «<b>{preset}</b>»")
@@ -363,7 +372,7 @@ def _col(row, *keys):
 
 def parse_rows(rows):
     """rows: list[dict] из results.csv -> dict серий."""
-    S = {k: [] for k in ("epoch", "tbox", "tcls", "vbox", "vcls", "p", "r", "map50", "map", "acc")}
+    S = {k: [] for k in ("epoch", "tbox", "tcls", "vbox", "vcls", "p", "r", "map50", "map", "acc", "b_map50", "b_map")}
     for r in rows:
         ep = _col(r, "epoch")
         if ep is None:
@@ -373,12 +382,34 @@ def parse_rows(rows):
         S["tcls"].append(_col(r, "train/cls_loss"))
         S["vbox"].append(_col(r, "val/box_loss", "val/loss"))
         S["vcls"].append(_col(r, "val/cls_loss"))
-        S["p"].append(_col(r, "metrics/precision(B)", "metrics/precision(M)"))
-        S["r"].append(_col(r, "metrics/recall(B)", "metrics/recall(M)"))
-        S["map50"].append(_col(r, "metrics/mAP50(B)", "metrics/mAP50(M)"))
-        S["map"].append(_col(r, "metrics/mAP50-95(B)", "metrics/mAP50-95(M)"))
+        # сегментация: главное - качество масок (M); ключевые точки - качество точек (P); рамки (B) остаются отдельным рядом
+        S["p"].append(_col(r, "metrics/precision(M)", "metrics/precision(P)", "metrics/precision(B)"))
+        S["r"].append(_col(r, "metrics/recall(M)", "metrics/recall(P)", "metrics/recall(B)"))
+        S["map50"].append(_col(r, "metrics/mAP50(M)", "metrics/mAP50(P)", "metrics/mAP50(B)"))
+        S["map"].append(_col(r, "metrics/mAP50-95(M)", "metrics/mAP50-95(P)", "metrics/mAP50-95(B)"))
+        S["b_map50"].append(_col(r, "metrics/mAP50(B)"))
+        S["b_map"].append(_col(r, "metrics/mAP50-95(B)"))
         S["acc"].append(_col(r, "metrics/accuracy_top1"))
     return S
+
+
+def fitness(S) -> list:
+    """Показатель, по которому Ultralytics выбирает best.pt: 0.1*mAP50 + 0.9*mAP50-95 (для масок и точек плюс то же по рамкам);
+    для классификации - точность top-1."""
+    out = []
+    for i in range(len(S["epoch"])):
+        a50, a = S["map50"][i], S["map"][i]
+        if a50 is None and a is None:
+            acc = S.get("acc", [None] * len(S["epoch"]))[i] if S.get("acc") else None
+            out.append(float(acc) if acc is not None and not math.isnan(acc) else 0.0)
+            continue
+        f = 0.1 * (a50 or 0) + 0.9 * (a or 0)
+        b50 = S["b_map50"][i] if S.get("b_map50") else None
+        b = S["b_map"][i] if S.get("b_map") else None
+        if (b50 is not None or b is not None) and (b50, b) != (a50, a):
+            f += 0.1 * (b50 or 0) + 0.9 * (b or 0)
+        out.append(f)
+    return out
 
 
 def _clean(v):

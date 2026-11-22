@@ -4,6 +4,7 @@ from __future__ import annotations
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from . import icons, style
+from .. import i18n
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 
@@ -29,6 +30,7 @@ class TourOverlay(QWidget):
         self.setGeometry(win.rect())
         win.installEventFilter(self)
         self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName(i18n.T("Тур по приложению"))
 
         self.card = QFrame(self)
         self.card.setObjectName("tourcard")
@@ -92,7 +94,7 @@ class TourOverlay(QWidget):
             self.hole = getter() if getter else None
         except Exception:
             self.hole = None
-        self.step_lbl.setText(f"Шаг {self.i + 1} из {len(self.steps)}")
+        self.step_lbl.setText(i18n.T("Шаг {i} из {n}  ·  Esc - выйти").format(i=self.i + 1, n=len(self.steps)))
         self.title.setText(title)
         self.text.setText(text)
         self.back.setEnabled(self.i > 0)
@@ -154,6 +156,16 @@ class TourOverlay(QWidget):
 
     def mousePressEvent(self, e):
         e.accept()                  # блокируем клики по приложению под затемнением
+
+    def focusNextPrevChild(self, nxt):
+        """Tab ходит только по кнопкам карточки (не уходит в окно под затемнением)."""
+        order = [b for b in (self.skip, self.back, self.next) if b.isVisible() and b.isEnabled()]
+        if not order:
+            return False
+        fw = self.focusWidget()
+        i = order.index(fw) if fw in order else (-1 if nxt else 0)
+        order[(i + (1 if nxt else -1)) % len(order)].setFocus(Qt.TabFocusReason)
+        return True
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape:

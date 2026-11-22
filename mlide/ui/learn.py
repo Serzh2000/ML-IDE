@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QPointF, QProcess, QProcessEnvironment, QRectF, Qt, QTimer, QUrl
+from PySide6.QtCore import QPointF, QProcess, QProcessEnvironment, QRectF, QThread, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
@@ -32,6 +32,44 @@ def find_python() -> str:
             return p
         fallback = fallback or p or ""
     return fallback
+
+
+def find_latest_csv(folder_text: str):
+    """runs/<task?>/<name>/results.csv самого свежего запуска (ограниченная глубина); None, если папки/файлов нет."""
+    if not (folder_text or "").strip():
+        return None
+    d = Path(folder_text.strip()) / "runs"
+    try:
+        if not d.is_dir():
+            return None
+        files = [p for pat in ("*/results.csv", "*/*/results.csv") for p in d.glob(pat)]
+        files.sort(key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return None
+    return files[-1] if files else None
+
+
+_LIVE_THREADS: set = set()          # потоки поиска живут до своего конца, даже если окно уже закрыто
+
+
+class BgFunc(QThread):
+    """Выполняет fn(*args) вне GUI-потока и отдаёт результат сигналом result."""
+    result = Signal(object)
+
+    def __init__(self, fn, *args):
+        super().__init__()
+        self._fn, self._args = fn, args
+        self.cancelled = False
+        _LIVE_THREADS.add(self)
+        self.finished.connect(lambda: _LIVE_THREADS.discard(self))
+
+    def run(self):
+        try:
+            r = self._fn(*self._args)
+        except Exception:  # noqa
+            r = None
+        if not self.cancelled:
+            self.result.emit(r)
 
 
 PROC_ERRORS = {
@@ -267,6 +305,23 @@ def diagnose_exit(code, log):
     return "Обучение прервалось", text
 
 
+def export_failed_card(log):
+    """Обучение завершилось, но экспорт ONNX упал: это не «обучение прервано»."""
+    reason = ""
+    for ln in reversed(log.splitlines()):
+        if "[ML IDE] export failed:" in ln:
+            reason = ln.split("export failed:", 1)[1].strip()[:300]
+            break
+    text = ("Обучение завершено, модель сохранена в runs/.../weights (best.pt). Не удалось только преобразовать её в ONNX "
+            "(он нужен для автоаннотации в ML IDE).")
+    if reason:
+        text += "<br><br><i>Причина:</i> " + html.escape(reason)
+    text += ("<br><br><b>Что делать:</b> проверьте, что установлены пакеты <code>onnx</code> и <code>onnxruntime</code> "
+             "(<code>pip install onnx onnxruntime</code>), и выполните в папке экспорта: "
+             "<code>yolo export model=runs/.../weights/best.pt format=onnx</code>. Либо используйте окно «Экспорт модели».")
+    return ("warn", "Обучение завершено, экспорт ONNX не удался", text)
+
+
 class TrainDialog(QDialog):
     def __init__(self, project, parent=None):
         super().__init__(parent)
@@ -391,11 +446,7 @@ class TrainDialog(QDialog):
         self.log.appendPlainText(text)
 
     def _find_csv(self):
-        d = self._dir() / "runs"
-        if not d.exists():
-            return None
-        files = sorted(d.rglob("results.csv"), key=lambda p: p.stat().st_mtime)
-        return files[-1] if files else None
+        return find_latest_csv(self.folder.text())
 
     def _read_total_epochs(self):
         try:
@@ -414,6 +465,10 @@ class TrainDialog(QDialog):
         self.poll(force=True)
 
     # ---- environment
+    def _idle_status(self):
+        """Статус после «Проверки»/«Установки»: если обучение ещё идёт - возвращаем его статус, а не пустую строку."""
+        self.status.setText("идёт обучение…" if self.running else "")
+
     def _run_quick(self, args, title):
         py = self.py.text().strip()
         if not py:
@@ -425,12 +480,12 @@ class TrainDialog(QDialog):
         pr.setProcessEnvironment(env)
         pr.setProcessChannelMode(QProcess.MergedChannels)
         pr.finished.connect(lambda *_: (self._append(textio.decode_stream(pr, pr.readAllStandardOutput())),
-                                        self.status.setText("")))
+                                        self._idle_status(), pr.deleteLater()))
 
         def failed(err):
             if err == QProcess.FailedToStart:       # `finished` is never emitted in this case
                 self._append(f"--- {title}: {PROC_ERRORS[err]}: {py} ---")
-                self.status.setText("")
+                self._idle_status()
         pr.errorOccurred.connect(failed)
         self.status.setText(f"{title}…")
         with paths.child_launch():           # без каталога DLL приложения (иначе Python падает с 0xC0000005)
@@ -453,6 +508,35 @@ class TrainDialog(QDialog):
         if self._inst:
             self._inst.readyReadStandardOutput.connect(
                 lambda: self._append(textio.decode_stream(self._inst, self._inst.readAllStandardOutput()).rstrip()))
+
+    def _torch_cuda_state(self, py):
+        """Проверка PyTorch выбранного Python в фоновом потоке (окно остаётся живым): 'yes' / 'no' / 'unknown'."""
+        from .help_dialogs import torch_cuda_state
+        return self._bg_call(lambda: torch_cuda_state(py), "unknown", "проверка видеокарты в PyTorch…")
+
+    def _gpu_info(self):
+        """nvidia-smi в фоне (результат кэшируется); пока идёт - окно живое, статус «Проверяю видеокарту…»."""
+        from .help_dialogs import cached_gpu, detect_gpu
+        g = cached_gpu()
+        return g if g is not None else self._bg_call(detect_gpu, {"found": False}, "Проверяю видеокарту…")
+
+    def _bg_call(self, fn, default, text):
+        import threading
+        from PySide6.QtCore import QEventLoop
+        res = {}
+        th = threading.Thread(target=lambda: res.setdefault("v", fn()), daemon=True)
+        th.start()
+        self.status.setText(text)
+        self.start_btn.setEnabled(False)                  # нельзя нажать «Начать» повторно, пока идёт проверка
+        loop = QEventLoop()
+        tm = QTimer()
+        tm.timeout.connect(lambda: loop.quit() if not th.is_alive() else None)
+        tm.start(100)
+        loop.exec()
+        tm.stop()
+        self.start_btn.setEnabled(True)
+        self.status.setText("")
+        return res.get("v", default)
 
     # ---- start / stop
     def start(self):
@@ -488,22 +572,31 @@ class TrainDialog(QDialog):
             return
         self._read_total_epochs()
         if not getattr(self, "_gpu_checked", False) and (self.total_epochs == 0 or self.total_epochs > 10):
-            from .help_dialogs import GpuHelpDialog, detect_gpu
-            if not detect_gpu().get("found"):
-                box = QMessageBox(QMessageBox.Warning, "Обучение",
-                                  "Видеокарта Nvidia не найдена, обучение пойдёт на процессоре. Это в десятки раз медленнее: полное обучение "
-                                  "(100 эпох) может занять много часов. Для пробы в экспорте поставьте 5-10 эпох и меньший размер изображения.",
-                                  parent=self)
+            from .help_dialogs import GpuHelpDialog
+            has_gpu = bool(self._gpu_info().get("found"))
+            warn = ""
+            if not has_gpu:
+                warn = ("Видеокарта Nvidia не найдена, обучение пойдёт на процессоре. Это в десятки раз медленнее: полное обучение "
+                        "(100 эпох) может занять много часов. Для пробы в экспорте поставьте 5-10 эпох и меньший размер изображения.")
+            elif self._torch_cuda_state(py) == "no":
+                warn = ("Видеокарта Nvidia есть, но установленный в этом Python PyTorch её не видит (версия без CUDA), поэтому обучение "
+                        "пойдёт на процессоре и будет в десятки раз медленнее. Нажмите «Про видеокарту…», чтобы поставить PyTorch с CUDA.")
+            if warn:
+                box = QMessageBox(QMessageBox.Warning, "Обучение", warn, parent=self)
                 go = box.addButton("Всё равно начать", QMessageBox.AcceptRole)
                 gpu = box.addButton("Про видеокарту…", QMessageBox.ActionRole)
                 box.addButton("Отмена", QMessageBox.RejectRole)
                 box.exec()
                 if box.clickedButton() is gpu:
-                    GpuHelpDialog(self).exec()
+                    GpuHelpDialog(self, python=py).exec()
                     return
                 if box.clickedButton() is not go:
                     return
             self._gpu_checked = True                        # предупреждаем один раз за сеанс окна
+        self._stopped = False
+        self._tail = ""
+        self._head: list[str] = []
+        self._cr_open = False
         self.proc = QProcess(self)
         self.proc.setWorkingDirectory(str(d))
         env = paths.child_qenv()
@@ -532,12 +625,14 @@ class TrainDialog(QDialog):
         if not self.running:
             return
         if QMessageBox.question(self, "Остановить обучение?", "Обучение будет прервано. Уже сохранённые эпохи останутся в папке runs "
-                                "(weights/last.pt и best.pt), продолжить с того же места нельзя без повторного запуска. Остановить?") == QMessageBox.Yes:
+                                "(weights/last.pt и best.pt). Продолжить позже можно вручную: model = YOLO('runs/.../weights/last.pt'); "
+                                "model.train(resume=True). Остановить?") == QMessageBox.Yes:
             self.stop()
 
     def stop(self, wait=False):
         if not self.running:
             return
+        self._stopped = True
         pid = self.proc.processId()
         if sys.platform == "win32" and pid:
             # kill() ends only the main python.exe; DataLoader workers would live on and keep the GPU busy
@@ -564,38 +659,122 @@ class TrainDialog(QDialog):
 
     def _on_out(self):
         text = textio.decode_stream(self.proc, self.proc.readAllStandardOutput())
-        text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
-        for ln in re.split(r"[\r\n]+", text):
-            if ln.strip():
-                self._append(ln.rstrip())
+        self._feed_log(text)
+
+    def _feed_log(self, text):
+        """Добавляет вывод в журнал: неполная строка ждёт продолжения, '\\r' (прогресс tqdm) заменяет последнюю строку,
+        первые строки (например, ссылка на загрузку весов) хранятся отдельно и не вытесняются."""
+        text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", getattr(self, "_tail", "") + text)
+        parts = re.split(r"(\r\n|\n|\r)", text)
+        self._tail = parts.pop()                      # незавершённый хвост
+        i = 0
+        while i + 1 < len(parts):
+            ln, sep = parts[i].rstrip(), parts[i + 1]
+            i += 2
+            if not ln.strip():
+                continue
+            if getattr(self, "_cr_open", False):
+                self._replace_last(ln)
+            else:
+                self._append(ln)
+                if len(self._head) < 30:
+                    self._head.append(ln)
+            self._cr_open = (sep == "\r")
+
+    def _replace_last(self, ln):
+        cur = self.log.textCursor()
+        cur.movePosition(cur.MoveOperation.End)
+        cur.movePosition(cur.MoveOperation.StartOfBlock, cur.MoveMode.KeepAnchor)
+        cur.removeSelectedText()
+        cur.insertText(ln)
+
+    def _log_text_for_diag(self):
+        """Хвост журнала + сохранённое начало (если оно уже вытеснено)."""
+        tail = self.log.toPlainText()[-6000:] + (("\n" + self._tail) if getattr(self, "_tail", "") else "")
+        return "\n".join(getattr(self, "_head", [])) + "\n" + tail
 
     def _on_finished(self, code, _status):
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        self.status.setText("завершено" if code == 0 else "обучение прервано, причина - справа")
-        if code != 0:
-            title, text = diagnose_exit(code, self.log.toPlainText()[-6000:])
-            self.explain.setHtml(cards_html([("warn", title, text)]))
-        self.poll(force=True, finished=(code == 0))
+        if self.proc is not None:
+            try:
+                self._feed_log(textio.decode_stream(self.proc, self.proc.readAllStandardOutput()))
+            except Exception:  # noqa
+                pass
+        if self._tail.strip():
+            self._append(self._tail.strip())
+            self._tail = ""
+        log = self._log_text_for_diag()
+        stopped = getattr(self, "_stopped", False)
+        export_failed = (not stopped) and code == 0 and "[ML IDE] export failed:" in log
+        extra = []
+        if stopped:
+            self.status.setText("остановлено пользователем")
+            extra = [("info", "Остановлено пользователем",
+                      "Уже сохранённые эпохи лежат в runs/.../weights (last.pt и best.pt). Продолжить можно вручную: "
+                      "<code>YOLO('runs/.../weights/last.pt').train(resume=True)</code>.")]
+        elif export_failed:
+            self.status.setText("обучение завершено, экспорт ONNX не удался")
+            extra = [export_failed_card(log)]
+        elif code == 0:
+            self.status.setText("завершено")
+        else:
+            self.status.setText("обучение прервано, причина - справа")
+            title, text = diagnose_exit(code, log[-6000:])
+            extra = [("warn", title, text)]
+        self.poll(force=True, finished=True, extra=extra)
+        if self.proc is not None:
+            self.proc.deleteLater()
+            self.proc = None
 
     # ---- polling results.csv
-    def poll(self, force=False, finished=False):
+    def poll(self, force=False, finished=None, extra=None):
         if not (self.running or force):
             return
-        csvp = self._find_csv()
-        if not csvp:
+        extra = list(extra or [])
+        if finished is None:
+            finished = not self.running                  # старый завершённый запуск не «растёт» - процесса нет
+        txt = self.folder.text().strip()
+        if not txt or not (Path(txt) / "runs").is_dir():          # нечего сканировать - без потока
+            self._poll_apply(None, finished, extra)
             return
-        if self.running and csvp.stat().st_mtime < self.started_mtime - 5:
-            return                                       # старый результат, ждём новый
+        old = getattr(self, "_scan_th", None)
+        if old is not None and old.isRunning():                   # поиск уже идёт - повторим после него
+            self._poll_again = (finished, extra)
+            return
+        if not self.running and not self.status.text():
+            self.status.setText("Ищу результаты…")
+        th = self._scan_th = BgFunc(find_latest_csv, txt)
+        th.result.connect(lambda p, th=th: self._scan_done(th, p, finished, extra))
+        th.start()
+
+    def _scan_done(self, th, csvp, finished, extra):
+        if th.cancelled:
+            return
+        if self.status.text() == "Ищу результаты…":
+            self.status.setText("")
+        self._poll_apply(csvp, finished, extra)
+        again = getattr(self, "_poll_again", None)
+        self._poll_again = None
+        if again:
+            self.poll(force=True, finished=again[0], extra=again[1])
+
+    def _poll_apply(self, csvp, finished, extra):
+        if not csvp or (self.running and csvp.stat().st_mtime < self.started_mtime - 5):
+            if extra:                                    # старый результат, ждём новый (но итоговые карточки показываем)
+                self.explain.setHtml(cards_html(extra))
+            return
         try:
             with open(csvp, encoding="utf-8", newline="") as f:
                 rows = list(csv.DictReader(f))
         except Exception:
+            if extra:
+                self.explain.setHtml(cards_html(extra))
             return
         S = K.parse_rows(rows)
         self.c_loss.set_data(S["epoch"], {"tbox": S["tbox"], "vbox": S["vbox"]})
         fill_quality_chart(self.c_map, S)
-        self.explain.setHtml(cards_html(K.explain_training(S, self.total_epochs, finished=finished)))
+        self.explain.setHtml(cards_html(extra + list(K.explain_training(S, self.total_epochs, finished=finished))))
 
     def open_results(self):
         d = self._dir() / "runs"
@@ -606,6 +785,9 @@ class TrainDialog(QDialog):
             self.hide()            # обучение продолжается в фоне; окно можно открыть снова из меню
             e.ignore()
         else:
+            th = getattr(self, "_scan_th", None)
+            if th is not None:
+                th.cancelled = True                     # поиск результатов отменён: ответ не придёт в закрытое окно
             super().closeEvent(e)
 
     def reject(self):

@@ -15,6 +15,9 @@ def get():
     from . import paths
     pr = paths.portable_root()
     if pr is not None:
-        pr.mkdir(parents=True, exist_ok=True)
-        return QSettings(str(pr / "settings.ini"), QSettings.IniFormat)
+        try:
+            pr.mkdir(parents=True, exist_ok=True)
+            return QSettings(str(pr / "settings.ini"), QSettings.IniFormat)
+        except OSError:                                      # папка программы только для чтения (Program Files): обычные настройки
+            pass
     return QSettings("MLIDE", "MLIDE")

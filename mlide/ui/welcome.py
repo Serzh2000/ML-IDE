@@ -9,6 +9,24 @@ from .. import __version__, paths
 from . import icons, style
 
 
+class _Card(QFrame):
+    """Карточка действия: фокус по Tab, Enter/Space/щелчок активируют, у неё есть доступное имя."""
+
+    def __init__(self, sig):
+        super().__init__()
+        self._sig = sig
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def mousePressEvent(self, e):
+        self._sig.emit()
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self._sig.emit()
+        else:
+            super().keyPressEvent(e)
+
+
 class WelcomePage(QWidget):
     importImages = Signal()
     importFolder = Signal()
@@ -63,7 +81,7 @@ class WelcomePage(QWidget):
         tour.setIcon(icons.icon("tour", style.ACCENT_HI))
         tour.setCursor(Qt.PointingHandCursor)
         tour.setFlat(True)
-        tour.setStyleSheet(f"QPushButton{{color:{style.ACCENT_HI};border:none;font-size:13px;}} QPushButton:hover{{color:{style.TEXT};}}")
+        tour.setStyleSheet(f"QPushButton{{color:{style.ACCENT_HI};border:none;font-size:13px;}} QPushButton:hover{{color:{style.TEXT};}} QPushButton:focus{{border:1px solid {style.ACCENT_HI};border-radius:6px;}}")
         tour.clicked.connect(self.startTour)
         col.addWidget(tour, 0, Qt.AlignHCenter)
         col.addSpacing(10)
@@ -91,17 +109,19 @@ class WelcomePage(QWidget):
             b.setFlat(True)
             b.setCursor(Qt.PointingHandCursor)
             b.setToolTip(p)
-            b.setStyleSheet(f"QPushButton{{color:{style.ACCENT_HI};border:none;font-size:13px;padding:3px 10px;}} QPushButton:hover{{color:{style.TEXT};}}")
+            b.setStyleSheet(f"QPushButton{{color:{style.ACCENT_HI};border:none;font-size:13px;padding:3px 10px;}} QPushButton:hover{{color:{style.TEXT};}} QPushButton:focus{{border:1px solid {style.ACCENT_HI};border-radius:6px;}}")
             b.clicked.connect(lambda _=False, p=p: self.openRecent.emit(p))
             self.recent_box.addWidget(b, 0, Qt.AlignHCenter)
 
     def _card(self, ico, title, desc, sig, primary):
-        f = QFrame()
+        f = _Card(sig)
+        f.setObjectName("wcard")
+        f.setAccessibleName(f"{title}. {desc}")
         f.setMinimumSize(330, 92)
         f.setMaximumWidth(330)
         bg = style.CARD_PRIMARY if primary else style.CARD
-        f.setStyleSheet(f"QFrame{{background:{bg};border:1px solid {style.ACCENT if primary else style.BORDER};border-radius:12px;}}"
-                        f"QFrame:hover{{border-color:{style.ACCENT_HI};}} QLabel{{background:transparent;border:none;}}")
+        f.setStyleSheet(f"QFrame#wcard{{background:{bg};border:1px solid {style.ACCENT if primary else style.BORDER};border-radius:12px;}}"
+                        f"QFrame#wcard:hover{{border-color:{style.ACCENT_HI};}} QFrame#wcard:focus{{border:2px solid {style.ACCENT_HI};}} QLabel{{background:transparent;border:none;}}")
         f.setCursor(Qt.PointingHandCursor)
         v = QVBoxLayout(f)
         v.setContentsMargins(16, 12, 16, 12)
@@ -117,5 +137,4 @@ class WelcomePage(QWidget):
         b.setWordWrap(True)
         v.addLayout(head)
         v.addWidget(b)
-        f.mousePressEvent = lambda e, s=sig: s.emit()
         return f

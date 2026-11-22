@@ -415,15 +415,20 @@ class ImportDialog(QDialog):
         self._busy_off()
         self.parsed, self.pv = parsed, pv
         self.status.setText("")
-        lines = [f"<p><b>Записей о картинках:</b> {pv.records} · <b>объектов:</b> {pv.objects} · "
-                 f"<b>картинки найдены:</b> {pv.matched} из {pv.records}"
-                 + (f" · <span style='color:#e0a030'>не найдены: {pv.unmatched}</span>" if pv.unmatched else "")
-                 + (f" · неоднозначных: {pv.ambiguous}" if pv.ambiguous else "") + "</p>"]
+        T = i18n.T                                           # целые фразы с {подстановками}: порядок слов в английском другой
+        head = T("<b>Записей о картинках:</b> {records} · <b>объектов:</b> {objects} · <b>картинки найдены:</b> {matched} из {records}"
+                 ).format(records=pv.records, objects=pv.objects, matched=pv.matched)
+        if pv.unmatched:
+            head += " · <span style='color:#e0a030'>" + T("не найдены: {n}").format(n=pv.unmatched) + "</span>"
+        if pv.ambiguous:
+            head += " · " + T("неоднозначных: {n}").format(n=pv.ambiguous)
+        lines = [f"<p>{head}</p>"]
         if pv.widened:
             lines.append("<p style='color:#8b92a1'>Картинки искались и в папке выше: рядом с разметкой их не оказалось.</p>")
         if pv.unmatched_samples:
-            lines.append("<p style='color:#8b92a1'>Например не найдено: " + ", ".join(html.escape(str(s)) for s in pv.unmatched_samples[:5]) +
-                         ". Укажите папку с картинками кнопкой выше, если они лежат отдельно.</p>")
+            lines.append("<p style='color:#8b92a1'>" + T("Например не найдено: {samples}. Укажите папку с картинками кнопкой выше, "
+                                                          "если они лежат отдельно.").format(
+                samples=", ".join(html.escape(str(s)) for s in pv.unmatched_samples[:5])) + "</p>")
         for n in pv.notes[:6]:
             lines.append(f"<p style='color:#8b92a1'>{html.escape(str(n))}</p>")
         self.info.setHtml("".join(lines))

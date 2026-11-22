@@ -44,10 +44,15 @@ def bgr_to_qpixmap(img):
 
 def draw_anns(img, anns, colors, names):
     out = img.copy()
-    for cls, kind, pts in anns:
+    for item in anns:
+        cls, kind, pts = item[:3]
+        kps = item[3] if len(item) > 3 else None
         col = colors[cls % len(colors)] if colors else (0, 255, 0)
         P = np.asarray(pts, dtype=np.int32)
-        if kind == "box":
+        for k in kps or []:                                   # ключевые точки (pose)
+            if len(k) > 2 and k[2] > 0:
+                cv2.circle(out, (int(k[0]), int(k[1])), 3, col, -1)
+        if kind in ("box", "pose"):
             x1, y1 = P.min(0)
             x2, y2 = P.max(0)
             cv2.rectangle(out, (x1, y1), (x2, y2), col, 2)
@@ -211,8 +216,15 @@ class PresetDialog(QDialog):
     def refresh_preview(self):
         if self.base_img is None or not self.entry:
             return
-        trip = [(a.cls, a.kind, [[x * self.scale, y * self.scale] for x, y in a.pts]) for a in self.entry.anns]
-        out, anns = augment_sample(self.base_img, trip, self.params(), self.rng)
+        trip = []
+        for a in self.entry.anns:
+            pts = [[x * self.scale, y * self.scale] for x, y in a.pts]
+            if a.kind == "pose" and a.kps:
+                trip.append((a.cls, a.kind, pts, [[k[0] * self.scale, k[1] * self.scale, *k[2:]] for k in a.kps]))
+            elif a.kind != "pose":
+                trip.append((a.cls, a.kind, pts))
+        from ..formats import _flip_idx
+        out, anns = augment_sample(self.base_img, trip, self.params(), self.rng, flip_idx=_flip_idx(self.project))
         cols = [hex_to_bgr(c["color"]) for c in self.project.classes] or [(0, 255, 0)]
         out = draw_anns(out, anns, cols, self.project.class_names())
         pm = bgr_to_qpixmap(out).scaled(self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
@@ -248,6 +260,17 @@ class ExportWorker(QThread):
             self.failed.emit(f"{type(e).__name__}: {e}")
 
 
+def _guess_format(project) -> str:
+    """Формат экспорта по умолчанию - по тому, что реально размечено в проекте."""
+    kinds = {a.kind for im in project.images for a in im.anns if not a.suggested}
+    if any(im.tag is not None for im in project.images) and not kinds:
+        return "ultra_cls"
+    for k, f in (("pose", "ultra_pose"), ("obb", "ultra_obb"), ("poly", "ultra_seg")):
+        if k in kinds:
+            return f
+    return "ultra_det"
+
+
 class ExportDialog(QDialog):
     def __init__(self, project: Project, parent=None):
         super().__init__(parent)
@@ -277,7 +300,7 @@ class ExportDialog(QDialog):
         self.fmt = QComboBox()
         for k, v in FORMATS.items():
             self.fmt.addItem(v, k)
-        self.fmt.setCurrentIndex(max(0, self.fmt.findData(s.get("fmt", "ultra_det"))))
+        self.fmt.setCurrentIndex(max(0, self.fmt.findData(s.get("fmt") or _guess_format(project))))
         f.addRow(self.fmt)
         out_row = QHBoxLayout()
         self.out = QLineEdit(s.get("out_dir", ""))
@@ -353,8 +376,8 @@ class ExportDialog(QDialog):
         self.family.addItems(list(MODEL_FAMILIES))
         self.family.setCurrentText(s.get("family", "YOLO11"))
         self.size = QComboBox()
-        self.size.addItems(["n", "s", "m", "l", "x"])
-        self.size.setCurrentText(s.get("size", "n"))
+        self._fill_sizes(s.get("size", "n"))
+        self.family.currentIndexChanged.connect(lambda *_: self._fill_sizes(self.size.currentText()))
         self.epochs = QSpinBox()
         self.epochs.setRange(1, 5000)
         self.epochs.setValue(int(s.get("epochs", 100)))
@@ -436,7 +459,7 @@ class ExportDialog(QDialog):
             self.preset.setCurrentIndex(max(0, self.preset.findData(s["preset"])))
             self.epochs.setValue(s["epochs"])
             self.imgsz.setValue(s["imgsz"])
-            self.size.setCurrentText(s["size"])
+            self._fill_sizes(s["size"])
             self.batch.setValue(s["batch"])
             self.bake.setChecked(s["bake_aug"])
             self.online.setChecked(s["online_aug"])
@@ -445,6 +468,16 @@ class ExportDialog(QDialog):
             self.patience.setValue(s.get("patience", 100))
             for k in ("train", "val", "test"):
                 self.sp[k].setValue(int(s[f"{k}_pct"]))
+
+    def _fill_sizes(self, want="n"):
+        """Размеры зависят от семейства (YOLOv9: t/s/m/c/e); выбранный размер заменяется ближайшим допустимым."""
+        from ..formats import map_size, valid_sizes
+        fam = self.family.currentText()
+        self.size.blockSignals(True)
+        self.size.clear()
+        self.size.addItems(list(valid_sizes(fam)))
+        self.size.setCurrentText(map_size(fam, want))
+        self.size.blockSignals(False)
 
     def _fmt_changed(self):
         ultra = self.fmt.currentData() in TASK_OF
@@ -521,57 +554,115 @@ class AutoWorker(QThread):
     done = Signal(int, int)       # images processed, boxes added
     failed = Signal(str)
 
+    _batch = Signal(object)       # внутренние: результаты пачками -> применяются в потоке интерфейса
+    _finish = Signal(int, str)
+
     def __init__(self, project, entries, model_path, conf, iou, imgsz, name_map, create_missing, replace_suggested):
         super().__init__()
         self.project, self.entries = project, entries
         self.model_path, self.conf, self.iou, self.imgsz = model_path, conf, iou, imgsz
         self.name_map, self.create_missing, self.replace = name_map, create_missing, replace_suggested
         self._cancel = False
+        self.skipped = 0              # сколько изображений не обработано (не читаются или ошибка модели)
+        self.added = 0
+        self.last_error = ""          # первая ошибка по кадрам (для показа пользователю)
+        # объект QThread живёт в потоке интерфейса, поэтому сигналы из run() идут в слоты через очередь и выполняются в GUI-потоке
+        self._batch.connect(self._apply_batch)
+        self._finish.connect(self._finish_gui)
 
     def cancel(self):
         self._cancel = True
+        self.requestInterruption()
+
+    def wait(self, msecs=None):
+        """Ожидание без заморозки интерфейса: пока поток жив, обрабатываем события (кроме ввода), в конце доставляем остаток пачек."""
+        from PySide6.QtCore import QCoreApplication, QEventLoop, QThread, QElapsedTimer
+        if QThread.currentThread() is self:
+            return super().wait()
+        t = QElapsedTimer()
+        t.start()
+        while not QThread.wait(self, 25):
+            QCoreApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
+            if msecs is not None and t.elapsed() >= msecs:
+                return False
+        QCoreApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
+        return True
 
     def run(self):
+        processed = 0
+        pending = []
+        err = ""
         try:
-            model = autolabel.load_model(self.model_path, self.imgsz)
-        except Exception as e:  # noqa
-            self.failed.emit(f"Не удалось загрузить модель:\n{e}")
-            return
-        added = 0
-        n = len(self.entries)
-        try:
+            try:
+                model = autolabel.load_model(self.model_path, self.imgsz, cancel=lambda: self._cancel)
+            except autolabel.Cancelled:
+                self._finish.emit(0, "")
+                return
+            except Exception as e:  # noqa
+                self._finish.emit(0, f"Не удалось загрузить модель:\n{e}")
+                return
+            n = len(self.entries)
             for i, e in enumerate(self.entries):
                 if self._cancel:
                     break
                 self.progress.emit(i, n)
                 try:
                     img = imgio.imread(e.path)
-                except (OSError, ValueError):               # битый или пропавший файл: пропускаем, остальные обрабатываем
-                    self.skipped = getattr(self, "skipped", 0) + 1
+                    dets = model.predict(img, self.conf, self.iou)
+                except Exception as ex:  # noqa              # битый файл или сбой модели на одном кадре: пропускаем, остальные не теряем
+                    self.skipped += 1
+                    if not self.last_error:
+                        self.last_error = f"{Path(str(e.path)).name}: {type(ex).__name__}: {ex}"
                     continue
-                dets = model.predict(img, self.conf, self.iou)
-                if self.replace:
-                    e.anns = [a for a in e.anns if not a.suggested]
-                for d in dets:
-                    cls = self._map(d, model)
-                    if cls is None:
-                        continue
-                    if d.obb and d.poly:
-                        e.anns.append(Annotation(cls, "obb", d.poly, suggested=True, conf=d.conf))
-                    elif d.kps and len(self.project.keypoints) == len(d.kps):
-                        x1, y1, x2, y2 = d.box
-                        e.anns.append(Annotation(cls, "pose", [[x1, y1], [x2, y2]], suggested=True, conf=d.conf, kps=d.kps))
-                    elif d.poly:
-                        e.anns.append(Annotation(cls, "poly", d.poly, suggested=True, conf=d.conf))
-                    else:
-                        x1, y1, x2, y2 = d.box
-                        e.anns.append(Annotation(cls, "box", [[x1, y1], [x2, y2]], suggested=True, conf=d.conf))
-                    added += 1
-            self.done.emit(min(i + 1, n) if n else 0, added)
+                if self._cancel:                            # прервали во время кадра: его результат не считаем
+                    break
+                pending.append((e, dets))
+                processed += 1
+                if len(pending) >= 8:
+                    self._batch.emit(pending)
+                    pending = []
         except Exception as ex:  # noqa
-            self.failed.emit(f"{type(ex).__name__}: {ex}")
+            err = f"{type(ex).__name__}: {ex}"
+        finally:
+            if pending:
+                self._batch.emit(pending)
+            self._finish.emit(processed, err)
 
-    def _map(self, d, model):
+    # ---- выполняются в потоке интерфейса
+    def _apply_batch(self, items):
+        for e, dets in items:
+            if self.replace:
+                e.anns = [a for a in e.anns if not a.suggested]
+            for d in dets:
+                cls = self._map(d, None)
+                if cls is None:
+                    continue
+                if d.is_cls:                                     # классификация: класс кадра (tag), рамки нет
+                    if e.tag is None or self.replace:
+                        e.tag = cls
+                        self.added += 1
+                    continue
+                if d.obb and d.poly:
+                    e.anns.append(Annotation(cls, "obb", d.poly, suggested=True, conf=d.conf))
+                elif d.kps and len(self.project.keypoints) == len(d.kps):
+                    x1, y1, x2, y2 = d.box
+                    e.anns.append(Annotation(cls, "pose", [[x1, y1], [x2, y2]], suggested=True, conf=d.conf, kps=d.kps))
+                elif d.poly:
+                    e.anns.append(Annotation(cls, "poly", d.poly, suggested=True, conf=d.conf))
+                else:
+                    x1, y1, x2, y2 = d.box
+                    e.anns.append(Annotation(cls, "box", [[x1, y1], [x2, y2]], suggested=True, conf=d.conf))
+                self.added += 1
+        if items:
+            self.project.dirty = True
+
+    def _finish_gui(self, processed, err):
+        if err:
+            self.failed.emit(err)
+        else:
+            self.done.emit(processed, self.added)
+
+    def _map(self, d, model=None):
         names = self.project.class_names()
         if self.name_map:                          # user-supplied model class names
             if d.cls >= len(self.name_map):
@@ -596,8 +687,8 @@ class AutoLabelDialog(QDialog):
         lay = winflags.scroll_layout(self)
         info = QLabel("Загрузите свою обученную (или любую YOLO) модель, и она предложит рамки. Они появятся "
                       "пунктиром как <b>подсказки</b> - проверьте их, затем примите (Y) или удалите.<br>"
-                      "<b>.onnx</b>: работает сразу (детекция YOLOv5/v7/v8/v9/v10/v11/v12/26). "
-                      "<b>.pt</b>: нужен <code>pip install ultralytics</code> (даёт и контуры сегментации).")
+                      "<b>.onnx</b>: работает сразу, без установки (детекция, сегментация, повёрнутые рамки, ключевые точки, классификация; "
+                      "YOLOv5-v12 и 26). <b>.pt</b>: нужен <code>pip install ultralytics</code>.")
         info.setWordWrap(True)
         lay.addWidget(info)
         f = QFormLayout()
@@ -672,7 +763,7 @@ class AutoLabelDialog(QDialog):
         if sc == 0:
             entries = [self.current] if self.current else []
         elif sc == 1:
-            entries = [e for e in self.project.images if not [a for a in e.anns if not a.suggested]]
+            entries = [e for e in self.project.images if not [a for a in e.anns if not a.suggested] and e.tag is None]
         else:
             entries = list(self.project.images)
         if not entries:
@@ -692,7 +783,11 @@ class AutoLabelDialog(QDialog):
     def _done(self, n_img, n_box):
         self.project.dirty = True
         self.bar.setValue(self.bar.maximum())
-        self.status.setText(f"Готово: подсказок {n_box}, изображений {n_img}. Закройте окно и проверьте их.")
+        msg = f"Готово: подсказок {n_box}, изображений {n_img}. Закройте окно и проверьте их."
+        sk = getattr(self.worker, "skipped", 0)
+        if sk:
+            msg += f" Пропущено кадров: {sk}. Первая ошибка: {getattr(self.worker, 'last_error', '')}"
+        self.status.setText(msg)
         self.run_btn.setEnabled(True)
         self.accepted_changes = True
 

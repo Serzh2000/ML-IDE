@@ -5,7 +5,7 @@ import tempfile
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("MLIDE_SETTINGS_FILE", os.path.join(__import__("tempfile").gettempdir(), "mlide_test_settings.ini"))
+os.environ.setdefault("MLIDE_SETTINGS_FILE", os.path.join(__import__("tempfile").mkdtemp(prefix="mlide_set_"), "s.ini"))
 os.environ.setdefault("ML_IDE_NO_TOUR", "1")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -68,7 +68,8 @@ def main():
     w.resize(1300, 800)
     w.show()
     w._open_path(str(tmp / "p.mlide.json"))
-    app.processEvents()
+    for _ in range(3):                   # отложенная раскладка панелей при старте должна успокоиться до измерений
+        app.processEvents()
     pr = w.project                       # окно работает со своей копией проекта, загруженной из файла
     cv = w.canvas
     e = w.entry

@@ -105,14 +105,15 @@ def cluster_hashes(hashes, threshold: int = 6, block: int = 256, progress=None):
     uf = _UF(m)
     for i0 in range(0, m, block):
         i1 = min(i0 + block, m)
-        x = uniq[i0:i1, None] ^ uniq[None, i0:]
-        d = _popcount(x)
-        ii, jj = np.nonzero(d <= threshold)
-        jj = jj + i0
-        ii = ii + i0
-        sel = jj > ii
-        for a, b in zip(ii[sel].tolist(), jj[sel].tolist()):
-            uf.union(a, b)
+        for j0 in range(i0, m, 8192):               # по столбцам тоже кусками: память ограничена block*8192 вместо block*m
+            j1 = min(j0 + 8192, m)
+            d = _popcount(uniq[i0:i1, None] ^ uniq[None, j0:j1])
+            ii, jj = np.nonzero(d <= threshold)
+            jj = jj + j0
+            ii = ii + i0
+            sel = jj > ii
+            for a, b in zip(ii[sel].tolist(), jj[sel].tolist()):
+                uf.union(a, b)
         if progress is not None and progress(i1, m) is False:
             return None
     comp_u = np.array([uf.find(i) for i in range(m)], dtype=np.int64)
@@ -123,12 +124,22 @@ def cluster_hashes(hashes, threshold: int = 6, block: int = 256, progress=None):
     return minidx[comp]
 
 
-def find_near_duplicates(paths, threshold: int = 6, progress=None) -> list[list[str]]:
+class Cancelled(Exception):
+    """Поиск дублей отменён пользователем."""
+
+
+def find_near_duplicates(paths, threshold: int = 6, progress=None, raise_on_cancel: bool = False) -> list[list[str]]:
     """Groups (size >= 2) of near-duplicate images. Unreadable files are ignored.
 
-    progress(done, total) -> False cancels (returns []). Hashing is the first half of the
-    reported total, matching the second.
+    progress(done, total) -> False cancels (returns [], or raises Cancelled with raise_on_cancel).
+    Hashing is the first half of the reported total, matching the second.
+    Note: grouping is single-linkage (a~b, b~c => a,b,c in one group even if a !~ c), so long
+    chains of gradually changing frames can merge into one big group.
     """
+    def _cancel():
+        if raise_on_cancel:
+            raise Cancelled()
+        return []
     paths = [str(p) for p in paths]
     n = len(paths)
     cancelled = False
@@ -142,8 +153,8 @@ def find_near_duplicates(paths, threshold: int = 6, progress=None) -> list[list[
 
     hs = hash_files(paths, p1)
     if hs is None or cancelled:
-        return []
-    ok = [i for i, h in enumerate(hs) if h is not None]
+        return _cancel()
+    ok =[i for i, h in enumerate(hs) if h is not None]
     if len(ok) < 2:
         return []
     arr = np.array([hs[i] for i in ok], dtype=np.uint64)
@@ -157,7 +168,7 @@ def find_near_duplicates(paths, threshold: int = 6, progress=None) -> list[list[
 
     labels = cluster_hashes(arr, threshold, progress=p2)
     if labels is None or cancelled:
-        return []
+        return _cancel()
     groups: dict[int, list[str]] = {}
     for k, lab in enumerate(labels.tolist()):
         groups.setdefault(lab, []).append(paths[ok[k]])
@@ -168,7 +179,7 @@ def find_near_duplicates(paths, threshold: int = 6, progress=None) -> list[list[
 _TRAIL = re.compile(r"[\s_\-.]*[fF]?\d+$")
 
 
-def source_key(path) -> str:
+def source_key(path, full: bool = False) -> str:
     """Group key for frames of the same video / sequence: '<parent folder>/<stem without trailing index>'.
 
     The trailing index is an optional separator run (space _ - .), an optional 'f', then
@@ -183,31 +194,46 @@ def source_key(path) -> str:
     p = Path(path)
     stem = p.stem
     base = _TRAIL.sub("", stem) if re.search(r"\d$", stem) else stem
+    if full:                                   # полный путь папки: одноимённые папки в разных местах не сливаются (build_groups)
+        import os
+        return f"{os.path.normcase(os.path.abspath(str(p.parent)))}/{base.lower()}"
     return f"{p.parent.name.lower()}/{base.lower()}"
+
+
+class _Groups(dict):
+    cancelled = False                      # True: поиск по содержимому отменён, группы построены только по именам
 
 
 def build_groups(paths, use_hash: bool = True, hash_threshold: int = 6,
                  use_names: bool = True, progress=None) -> dict[str, str]:
     """Map path -> group id ('g00000' = index of the first member). Merges near-duplicate
-    clusters and filename-sequence groups with union-find; unrelated images are singletons."""
+    clusters and filename-sequence groups with union-find; unrelated images are singletons.
+    The result has `.cancelled == True` if the hash search was cancelled (groups then use names only)."""
+    cancelled = False
     paths = [str(p) for p in paths]
     n = len(paths)
     uf = _UF(n)
     if use_names:
         seen: dict[str, int] = {}
         for i, p in enumerate(paths):
-            k = source_key(p)
+            k = source_key(p, full=True)
             if k in seen:
                 uf.union(seen[k], i)
             else:
                 seen[k] = i
     if use_hash and n > 1:
         idx = {p: i for i, p in enumerate(paths)}
-        for grp in find_near_duplicates(paths, hash_threshold, progress):
+        try:
+            found = find_near_duplicates(paths, hash_threshold, progress, raise_on_cancel=True)
+        except Cancelled:
+            found, cancelled = [], True
+        for grp in found:
             a = idx[grp[0]]
             for q in grp[1:]:
                 uf.union(a, idx[q])
-    return {p: f"g{uf.find(i):05d}" for i, p in enumerate(paths)}
+    out = _Groups({p: f"g{uf.find(i):05d}" for i, p in enumerate(paths)})
+    out.cancelled = cancelled
+    return out
 
 
 # ---------------------------------------------------------------- splitting

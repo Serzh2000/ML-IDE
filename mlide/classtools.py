@@ -11,10 +11,12 @@ def class_usage(project: Project) -> list:
         for a in im.anns:
             if not a.suggested and 0 <= a.cls < len(counts):
                 counts[a.cls] += 1
+        if im.tag is not None and 0 <= im.tag < len(counts):          # класс кадра (классификация) - тоже разметка
+            counts[im.tag] += 1
     return counts
 
 
-def remap_classes(project: Project, mapping: dict) -> None:
+def remap_classes(project: Project, mapping: dict) -> dict:
     """mapping: old index -> new index (in the *old* numbering space of the surviving classes),
     or None to delete those objects. Classes not listed keep themselves. Afterwards every class that
     no object-mapping targets and that is itself remapped/deleted is removed from the class list,
@@ -42,13 +44,26 @@ def remap_classes(project: Project, mapping: dict) -> None:
     dropped = {i for i in range(n) if full[i] != i}
     keep = [i for i in range(n) if i not in dropped]
     renum = {old: new for new, old in enumerate(keep)}
+    shift = len(dropped)
+    orphans = 0                                       # объекты/теги с номером класса вне списка (холст такие допускает): не теряем и не падаем
     for im in project.images:
         for a in im.anns:
-            a.cls = renum[a.cls]
+            if a.cls in renum:
+                a.cls = renum[a.cls]
+            else:
+                orphans += 1
+                if a.cls >= n:
+                    a.cls -= shift                    # остаются «вне списка», как и были
         if im.tag is not None:
-            im.tag = renum.get(im.tag)
+            if im.tag in renum:
+                im.tag = renum[im.tag]
+            else:
+                orphans += 1
+                if im.tag >= n:
+                    im.tag -= shift
     project.classes = [project.classes[i] for i in keep]
     project.dirty = True
+    return {"orphans": orphans}
 
 
 def merge_classes(project: Project, src: int, dst: int) -> None:

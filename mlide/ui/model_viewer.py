@@ -112,7 +112,7 @@ class ModelViewerDialog(QDialog):
         legend = QLabel("  ".join(f"<span style='color:{COLORS[k]}'>■</span> {t}" for k, t in (
             ("conv", "свёртки"), ("act", "активации"), ("pool", "пулинг/масштаб"), ("shape", "формы/склейка"),
             ("math", "арифметика"), ("io", "вход/выход"))))
-        legend.setStyleSheet("color:#8b92a1")
+        legend.setStyleSheet(f"color:{style.MUTED}")
         bar.addWidget(legend)
         sv.addLayout(bar)
         sp = QSplitter(Qt.Horizontal)
@@ -198,7 +198,7 @@ class ModelViewerDialog(QDialog):
             "<b>Sigmoid + Mul</b> вместе дают активацию SiLU, <b>Concat/Split/Add</b> смешивают потоки, "
             "<b>MaxPool/Resize</b> меняют масштаб. В конце всё сводится к списку кандидатов-рамок.</p>"
             f"<table cellpadding='4'><tr><th align='left'>Операция</th><th>шт.</th><th align='left'>Что это</th></tr>{rows}</table>"
-            "<p style='color:#8b92a1'>Совет: параметров больше - модель точнее, но медленнее и требует больше данных. "
+            f"<p style='color:{style.MUTED}'>Совет: параметров больше - модель точнее, но медленнее и требует больше данных. "
             "Для слабых устройств берут размер n и маленький вход.</p>")
 
     # ------------------------------------------------------------------ таблица
@@ -356,7 +356,7 @@ class ModelViewerDialog(QDialog):
         it = sel[0]
         for p, k, e in self.edges:
             if it.key in (p, k):
-                e.setPen(QPen(QColor("#7aa2ff"), 2.4))
+                e.setPen(QPen(QColor(style.ACCENT_HI), 2.4))
                 e.setZValue(1.5)
         m = self.model
         if isinstance(it.key, tuple):

@@ -54,16 +54,41 @@ def analyze_labels(gt, preds, names, conf_hi=0.5):
     return score, issues
 
 
+def analyze_tag(tag, preds, names, conf_hi=0.5):
+    """Классификация: тег кадра (индекс класса) против предсказания модели (Detection.is_cls).
+    Возвращает (score, [описания], имя_предсказанного | None)."""
+    nm = lambda c: names[c] if 0 <= c < len(names) else f"#{c}"
+    cl = [d for d in preds if getattr(d, "is_cls", False)]
+    if not cl:
+        return 0.0, [], None
+    top = max(cl, key=lambda d: d.conf)
+    if top.cls == tag or top.conf < conf_hi:
+        return 0.0, [], nm(top.cls)
+    return 1.0 + top.conf, [f"класс кадра «{nm(tag)}», модель предсказывает «{nm(top.cls)}» ({top.conf:.2f})"], nm(top.cls)
+
+
 class _Worker(QThread):
     progress = Signal(int, int)
-    row = Signal(int, float, str)         # индекс изображения, оценка, описание
+    row = Signal(str, float, str)         # путь изображения, оценка, описание
     done = Signal()
     failed = Signal(str)
 
     def __init__(self, project, model_path, mode, conf, imgsz=640):
         super().__init__()
-        self.project, self.model_path, self.mode, self.conf, self.imgsz = project, model_path, mode, conf, imgsz
+        self.model_path, self.mode, self.conf, self.imgsz = model_path, mode, conf, imgsz
         self._cancel = False
+        # снимок данных делаем здесь, в потоке интерфейса: пока идёт проверка, пользователь может править проект
+        self.names = list(project.class_names())
+        self.todo = []
+        for e in project.images:
+            real = [(a.cls, a.bbox()) for a in e.anns if not a.suggested]
+            tag = getattr(e, "tag", None)
+            if mode == 0 and real:
+                self.todo.append((str(e.path), real, None))
+            elif mode == 0 and tag is not None:                 # классификация: класс кадра без рамок
+                self.todo.append((str(e.path), [], int(tag)))
+            elif mode == 1 and not real and tag is None:
+                self.todo.append((str(e.path), real, None))
 
     def cancel(self):
         self._cancel = True
@@ -74,25 +99,24 @@ class _Worker(QThread):
         except Exception as e:  # noqa
             self.failed.emit(f"Не удалось загрузить модель: {e}")
             return
-        names = self.project.class_names()
-        todo = []
-        for i, e in enumerate(self.project.images):
-            real = [a for a in e.anns if not a.suggested]
-            if (self.mode == 0 and real) or (self.mode == 1 and not real):
-                todo.append(i)
+        names = self.names
+        todo = self.todo
         try:
-            for k, i in enumerate(todo):
+            for k, (path, gt, tag) in enumerate(todo):
                 if self._cancel:
                     break
                 self.progress.emit(k, len(todo))
-                e = self.project.images[i]
+                i = path
                 try:
-                    img = imgio.imread(e.path)
+                    img = imgio.imread(path)
                 except Exception:
                     continue
                 preds = model.predict(img, 0.10 if self.mode == 1 else self.conf, 0.45)
-                if self.mode == 0:
-                    gt = [(a.cls, a.bbox()) for a in e.anns if not a.suggested]
+                if self.mode == 0 and tag is not None:
+                    score, issues, _pred = analyze_tag(tag, preds, names, self.conf)
+                    if issues:
+                        self.row.emit(i, score, "; ".join(issues))
+                elif self.mode == 0:
                     score, issues = analyze_labels(gt, [d for d in preds if d.conf >= self.conf], names)
                     if issues:
                         self.row.emit(i, score, "; ".join(issues[:3]) + (f" (+{len(issues) - 3})" if len(issues) > 3 else ""))
@@ -198,8 +222,8 @@ class ReviewDialog(QDialog):
     def _row(self, i, score, text):
         r = self.table.rowCount()
         self.table.insertRow(r)
-        it0 = QTableWidgetItem(Path(self.project.images[i].path).name)
-        it0.setData(Qt.UserRole, i)
+        it0 = QTableWidgetItem(Path(i).name)
+        it0.setData(Qt.UserRole, i)                         # путь, а не индекс: список кадров может измениться
         it1 = QTableWidgetItem(f"{score:.2f}")
         it1.setData(Qt.UserRole, score)
         self.table.setItem(r, 0, it0)
@@ -223,12 +247,19 @@ class ReviewDialog(QDialog):
             self.table.setItem(r, 2, QTableWidgetItem(txt))
         self.go.setEnabled(True)
         self.bar.setVisible(False)
-        self.status.setText(f"Найдено кадров для просмотра: {len(rows)}." if rows else "Подозрительных кадров не найдено")
+        shown = min(len(rows), 2000)
+        self.status.setText((f"Найдено кадров для просмотра: {len(rows)}" + (f" (показаны первые {shown})." if len(rows) > shown else "."))
+                            if rows else "Подозрительных кадров не найдено")
 
     def _open(self, row, _c):
-        i = self.table.item(row, 0).data(Qt.UserRole)
-        if i is not None:
-            self.goto.emit(int(i))
+        p = self.table.item(row, 0).data(Qt.UserRole)
+        if p is None:
+            return
+        for i, e in enumerate(self.project.images):          # индекс ищем по пути в момент открытия
+            if e.path == p:
+                self.goto.emit(i)
+                return
+        self.status.setText("Этого изображения уже нет в проекте")
 
     def reject(self):
         if self.worker and self.worker.isRunning():

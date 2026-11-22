@@ -163,7 +163,7 @@ def test_coco_export_and_roundtrip():
             assert [c["name"] for c in d["categories"]] == ["кошка", "dog", "bird"]
             ids = {i["id"] for i in d["images"]}
             for a in d["annotations"]:
-                assert a["image_id"] in ids and 0 <= a["category_id"] < 3
+                assert a["image_id"] in ids and 1 <= a["category_id"] <= 3
                 x, y, w, h = a["bbox"]
                 im = next(i for i in d["images"] if i["id"] == a["image_id"])
                 assert x >= 0 and y >= 0 and x + w <= im["width"] + 1e-6 and y + h <= im["height"] + 1e-6

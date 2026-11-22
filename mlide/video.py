@@ -35,10 +35,15 @@ def _short_path(path: str):
         return None
     try:
         import ctypes
-        buf = ctypes.create_unicode_buffer(1024)
-        n = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, 1024)
-        if 0 < n < 1024:
-            return buf.value
+        size = 1024
+        for _ in range(2):                    # n > size: нужен буфер побольше (n включает завершающий ноль)
+            buf = ctypes.create_unicode_buffer(size)
+            n = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, size)
+            if 0 < n < size:
+                return buf.value
+            if n <= 0:
+                break
+            size = n + 1
     except Exception:
         pass
     return None
@@ -89,11 +94,13 @@ def video_info(path) -> dict:
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
         w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-    if frames < 0:
+    if frames < 0 or frames > 50_000_000:      # битые метаданные (webm/mkv/потоки отдают мусор вместо числа кадров)
         frames = 0
     if not (0 < fps < 1000):
         fps = 0.0
     dur = frames / fps if fps > 0 and frames > 0 else 0.0
+    if dur > 30 * 86400:                       # дольше 30 суток - явная ошибка метаданных
+        frames, dur = 0, 0.0
     return {"frames": frames, "fps": fps, "width": w, "height": h, "duration_sec": dur}
 
 
@@ -112,7 +119,7 @@ def _scene_sig(frame) -> np.ndarray:
 
 def extract_frames(video_path, out_dir, every_n=None, every_sec=None, scene_threshold=None,
                    max_frames=None, prefix=None, quality=95, progress=None,
-                   start_sec=0, end_sec=None) -> list[Path]:
+                   start_sec=0, end_sec=None, info=None) -> list[Path]:
     """Extract frames to `out_dir` as JPEG `<prefix>_<frameindex:06d>.jpg`; returns written paths.
 
     Exactly one mode may be given (default every_sec=1.0):
@@ -125,6 +132,8 @@ def extract_frames(video_path, out_dir, every_n=None, every_sec=None, scene_thre
     progress(done, total) -> False cancels (already written files stay; they are returned).
     `total` is the number of frames in the range (0 if unknown); `done` frames processed.
     start_sec/end_sec limit the range; frame indices in names are absolute video indices.
+    `info` (optional dict) receives {"fps": float, "fps_assumed": bool}: fps_assumed=True means the container
+    gave no valid FPS and 25 was assumed (time-based modes / start_sec / end_sec are then approximate).
     """
     modes = [m for m in (every_n, every_sec, scene_threshold) if m is not None]
     if len(modes) > 1:
@@ -141,18 +150,49 @@ def extract_frames(video_path, out_dir, every_n=None, every_sec=None, scene_thre
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     prefix = _safe_prefix(prefix if prefix is not None else Path(video_path).stem)
+    try:                                                   # две разные видеозаписи с одним именем (a.mp4 и sub/a.avi) - разные префиксы
+        import hashlib
+        out_dir_ = Path(out_dir)
+        out_dir_.mkdir(parents=True, exist_ok=True)
+        marker = out_dir_ / f".src_{prefix}"
+        vp = Path(video_path)
+        # стабильный ключ источника: имя файла + размер + имя папки (не абсолютный путь: после переноса проекта путь меняется,
+        # и тот же ролик получал новый префикс, а кадры дублировались)
+        src_id = f"{vp.name}|{vp.stat().st_size}|{vp.resolve().parent.name}"
+        if marker.exists():
+            old = marker.read_text(encoding="utf-8")
+            same = old == src_id
+            if not same and (os.path.isabs(old) or "|" not in old):          # старый формат маркера: абсолютный путь
+                same = Path(old).name == vp.name
+            if not same:
+                prefix = f"{prefix}_{hashlib.md5(src_id.encode('utf-8')).hexdigest()[:4]}"
+                marker = out_dir_ / f".src_{prefix}"
+        marker.write_text(src_id, encoding="utf-8")
+    except OSError:
+        pass
     written: list[Path] = []
 
     with _open_capture(video_path) as cap:
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        if not (0 < fps < 1000):
+        fps_assumed = not (0 < fps < 1000)
+        if fps_assumed:
             fps = 25.0
+        if info is not None:
+            info["fps"], info["fps_assumed"] = fps, fps_assumed
+        if fps_assumed:
+            try:
+                from . import applog
+                applog.logger().warning("video: %s has no valid FPS, assuming 25", video_path)
+            except Exception:
+                pass
         n_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if n_total < 0 or n_total > 50_000_000:
+            n_total = 0
         start = max(0, int(round(start_sec * fps))) if start_sec else 0
         end = int(round(end_sec * fps)) if end_sec is not None else None  # exclusive
-        if end is None and n_total > 0:
-            end = n_total
-        total = max(0, end - start) if end is not None else 0
+        # без end_sec НЕ обрезаем по числу кадров из метаданных (VFR/webm/mkv врут): читаем до реального конца;
+        # n_total нужен только для индикатора хода
+        total = max(0, end - start) if end is not None else max(0, n_total - start)
         if start > 0:
             cap.set(cv2.CAP_PROP_POS_FRAMES, start)
             # trust the real position (some codecs seek to a keyframe)
@@ -198,8 +238,10 @@ def extract_frames(video_path, out_dir, every_n=None, every_sec=None, scene_thre
                 if not ok:
                     break
             if keep:
+                if frame is None:
+                    break
                 p = out_dir / f"{prefix}_{idx:06d}.jpg"
-                imgio.imwrite(p, frame, quality)
+                imgio.imwrite(p, frame, quality)            # атомарно; при сбое кодирования/записи - IOError
                 written.append(p)
             idx += 1
             done += 1

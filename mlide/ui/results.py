@@ -19,12 +19,20 @@ from .. import autolabel, imgio
 from .. import knowledge as K
 from ..model import PALETTE
 from .dialogs import bgr_to_qpixmap, hex_to_bgr
-from .learn import LineChart, cards_html, fill_quality_chart
+from .learn import BgFunc, LineChart, cards_html, fill_quality_chart
 
 EXPLAIN_IMG = {
     "results.png": ("Все графики обучения", "Кривые ошибок (loss) по эпохам и метрик качества. Loss должны снижаться, метрики - расти и выходить на плато."),
     "confusion_matrix_normalized.png": ("Матрица ошибок (в долях)", "Столбцы - что на самом деле, строки - что предсказала модель. По диагонали должны быть значения около 1.0. Пятна вне диагонали - какие классы путаются; строка/столбец background - пропуски и ложные срабатывания."),
     "confusion_matrix.png": ("Матрица ошибок (в штуках)", "То же, но в абсолютных числах: сколько объектов угадано и сколько перепутано."),
+    "MaskPR_curve.png": ("Кривая Precision-Recall (маски)", "То же, что для рамок, но по качеству контуров (сегментация): чем ближе кривая к правому верхнему углу, тем точнее маски."),
+    "MaskF1_curve.png": ("F1 по порогу уверенности (маски)", "Максимум кривой - лучший порог confidence для масок."),
+    "MaskP_curve.png": ("Precision по порогу уверенности (маски)", "Как растёт точность масок при повышении порога confidence."),
+    "MaskR_curve.png": ("Recall по порогу уверенности (маски)", "Как падает полнота масок при повышении порога confidence."),
+    "PosePR_curve.png": ("Кривая Precision-Recall (ключевые точки)", "Качество ключевых точек: чем ближе кривая к правому верхнему углу, тем лучше."),
+    "PoseF1_curve.png": ("F1 по порогу уверенности (точки)", "Максимум кривой - лучший порог confidence для поз."),
+    "PoseP_curve.png": ("Precision по порогу уверенности (точки)", "Как растёт точность точек при повышении порога confidence."),
+    "PoseR_curve.png": ("Recall по порогу уверенности (точки)", "Как падает полнота точек при повышении порога confidence."),
     "BoxPR_curve.png": ("Кривая Precision-Recall", "Чем ближе кривая к правому верхнему углу, тем лучше. Площадь под ней и есть mAP50. Если у одного класса кривая заметно ниже остальных - ему не хватает данных."),
     "BoxF1_curve.png": ("F1 по порогу уверенности", "Максимум кривой - лучший порог confidence для работы модели (обычно 0.3-0.5)."),
     "BoxP_curve.png": ("Precision по порогу уверенности", "Как растёт точность при повышении порога confidence."),
@@ -151,13 +159,40 @@ class ResultsDialog(QDialog):
             self.folder.setText(d)
             self._scan()
 
+    @staticmethod
+    def _find_runs(base: Path):
+        # ограниченная глубина: results.csv, runs/*/, runs/*/*/ (полный rglob по большому диску подвешивает окно)
+        cand = []
+        try:
+            for pat in ("results.csv", "*/results.csv", "*/*/results.csv", "*/*/*/results.csv"):
+                cand += list(base.glob(pat))
+            return sorted(cand, key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            return []
+
     def _scan(self):
-        base = Path(self.folder.text().strip() or ".")
+        txt = self.folder.text().strip()
+        base = Path(txt) if txt else None
+        old = getattr(self, "_scan_th", None)
+        if old is not None:
+            old.cancelled = True                       # устаревший поиск (папку сменили) - его ответ не нужен
+        if base is not None and base.is_dir():         # поиск в фоне, окно остаётся живым
+            self.summary.setText("Ищу результаты…")
+            th = self._scan_th = BgFunc(self._find_runs, base)
+            th.result.connect(lambda found, th=th: None if th.cancelled else self._scan_apply(base, found or []))
+            th.start()
+        else:
+            self._scan_apply(base, [])
+
+    def done(self, r):
+        th = getattr(self, "_scan_th", None)
+        if th is not None:
+            th.cancelled = True                        # окно закрыто - поиск результатов отменён
+        super().done(r)
+
+    def _scan_apply(self, base, found):
         self.runs.blockSignals(True)
         self.runs.clear()
-        found = []
-        if base.exists():
-            found = sorted(base.rglob("results.csv"), key=lambda p: p.stat().st_mtime, reverse=True)
         for p in found:
             try:
                 label = str(p.parent.relative_to(base))
@@ -210,15 +245,15 @@ class ResultsDialog(QDialog):
         n = len(S["epoch"])
         if not n:
             return "Файл результатов пуст."
-        fit = [(0.1 * (S["map50"][i] or 0) + 0.9 * (S["map"][i] or 0), i) for i in range(n)]
-        bi = max(fit)[1]            # так Ultralytics выбирает эпоху для best.pt
+        fit = [(f, i) for i, f in enumerate(K.fitness(S))]
+        bi = max(fit)[1]            # так Ultralytics выбирает эпоху для best.pt (для классификации - по точности)
 
         def row(name, i):
             return (f"<tr><td>{name}</td><td align='right'>{int(S['epoch'][i])}</td>"
                     f"<td align='right'><b>{self._f(S['map50'][i])}</b></td><td align='right'>{self._f(S['map'][i])}</td>"
                     f"<td align='right'>{self._f(S['p'][i])}</td><td align='right'>{self._f(S['r'][i])}</td></tr>")
 
-        stopped = " (остановлено раньше срока)" if total and n < total else ""
+        stopped = f" (завершено на эпохе {n} из {total})" if total and n < total else ""
         return (f"<b>Эпох пройдено: {n}{' из ' + str(total) if total else ''}</b>{stopped}. "
                 "Лучшая модель (<code>best.pt</code>) - та, у которой выше сочетание mAP50 и mAP50-95."
                 "<table cellpadding='3'><tr><th align='left'>Версия</th><th>эпоха</th><th>mAP50</th>"
@@ -339,10 +374,8 @@ class ResultsDialog(QDialog):
             col = palette[d.cls % len(palette)]
             nm = names[d.cls] if d.cls < len(names) else (d.name or str(d.cls))
             counts[nm] = counts.get(nm, 0) + 1
-            x1, y1, x2, y2 = map(int, d.box)
-            cv2.rectangle(out, (x1, y1), (x2, y2), col, th)
-            cv2.putText(out, f"{nm} {d.conf:.2f}", (x1, max(14, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX,
-                        max(0.5, th / 3), col, max(1, th - 1), cv2.LINE_AA)
+        from .live_test import draw_dets
+        out = draw_dets(out, dets, names)
         self._test_pix = bgr_to_qpixmap(out)
         self._fit_test()
         summ = ", ".join(f"{k} ×{v}" for k, v in counts.items()) or "ничего не найдено"

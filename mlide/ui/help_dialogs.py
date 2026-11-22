@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import sys
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication
@@ -12,27 +13,63 @@ from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QLineEdit, QMessage
 
 from .. import paths, textio
 
-from .learn import cards_html
+from .learn import BgFunc, cards_html
 
 
-def detect_gpu() -> dict:
-    """Читает nvidia-smi. Возвращает {found, name, driver, cuda, raw}."""
+_GPU_CACHE: dict | None = None
+
+
+def cached_gpu() -> dict | None:
+    """Результат detect_gpu(), если он уже получен (без запуска процессов); иначе None."""
+    return _GPU_CACHE
+
+
+def detect_gpu(force: bool = False) -> dict:
+    """Читает nvidia-smi (результат запоминается на сеанс). Возвращает {found, name, driver, cuda, mem}.
+    Запускает процессы: из окна вызывайте только в фоновом потоке (GpuProbe) или через cached_gpu()."""
+    global _GPU_CACHE
+    if _GPU_CACHE is not None and not force:
+        return _GPU_CACHE
     exe = shutil.which("nvidia-smi")
     if not exe:
-        return {"found": False}
+        _GPU_CACHE = {"found": False}
+        return _GPU_CACHE
     try:
+        # CUDA-версия есть только в шапке обычного вывода, имя/драйвер/память надёжно даёт CSV: два коротких вызова, по 5 с максимум
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         q = subprocess.run([exe, "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"], capture_output=True,
-                           text=True, timeout=15)
-        full = subprocess.run([exe], capture_output=True, text=True, timeout=15).stdout
+                           text=True, timeout=5, creationflags=flags)
         name, driver, mem = [x.strip() for x in q.stdout.strip().splitlines()[0].split(",")]
-        m = re.search(r"CUDA Version:\s*([\d.]+)", full)
-        return {"found": True, "name": name, "driver": driver, "mem": mem, "cuda": m.group(1) if m else "?"}
+        m = re.search(r"CUDA Version:\s*([\d.]+)", _smi_full(exe, flags))
+        _GPU_CACHE = {"found": True, "name": name, "driver": driver, "mem": mem, "cuda": m.group(1) if m else "?"}
     except Exception as e:  # noqa
-        return {"found": False, "error": str(e)}
+        _GPU_CACHE = {"found": False, "error": str(e)}
+    return _GPU_CACHE
+
+
+def _smi_full(exe, flags) -> str:
+    try:
+        return subprocess.run([exe], capture_output=True, text=True, timeout=5, creationflags=flags).stdout
+    except Exception:  # noqa
+        return ""
+
+
+def torch_cuda_state(py: str, timeout: int = 40) -> str:
+    """Что видит PyTorch в данном Python: 'yes' (CUDA доступна), 'no' (torch есть, CUDA нет), 'unknown'."""
+    if not py:
+        return "unknown"
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        r = subprocess.run([py, "-c", "import torch;print('CUDA_OK' if torch.cuda.is_available() else 'CUDA_NO')"],
+                           capture_output=True, text=True, timeout=timeout, creationflags=flags, env=paths.child_env())
+        out = r.stdout or ""
+        return "yes" if "CUDA_OK" in out else "no" if "CUDA_NO" in out else "unknown"
+    except Exception:  # noqa
+        return "unknown"
 
 
 class GpuHelpDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, python: str = ""):
         super().__init__(parent)
         self.setWindowTitle("Видеокарта и ускорение обучения")
         self.resize(760, 600)
@@ -41,7 +78,8 @@ class GpuHelpDialog(QDialog):
         self.view.setOpenExternalLinks(True)
         lay.addWidget(self.view, 1)
         pr = QHBoxLayout()
-        self.py = QLineEdit(shutil.which("python") or shutil.which("py") or "")
+        from .learn import find_python         # тот же выбор Python, что и в окне «Обучение» (без заглушки Microsoft Store)
+        self.py = QLineEdit(python or find_python())
         self.py.setToolTip("<p>Python, в котором установлен (или будет установлен) PyTorch. Тот же путь указан в окне «Обучение».</p>")
         self.install_btn = QPushButton("Установить PyTorch с CUDA…")
         self.install_btn.setProperty("primary", True)
@@ -72,7 +110,10 @@ class GpuHelpDialog(QDialog):
         self._fill()
 
     def _install(self):
-        g = detect_gpu()
+        g = cached_gpu()
+        if g is None:
+            QMessageBox.information(self, "PyTorch с CUDA", "Ещё проверяю видеокарту - повторите через несколько секунд.")
+            return
         if not g.get("found"):
             QMessageBox.information(self, "PyTorch с CUDA", "Видеокарта Nvidia не найдена (nvidia-smi недоступен). "
                                     "Ставить сборку с CUDA нет смысла.")
@@ -142,7 +183,13 @@ class GpuHelpDialog(QDialog):
         super().reject()
 
     def _fill(self):
-        g = detect_gpu()
+        g = cached_gpu()
+        if g is None:                                  # nvidia-smi - в фоне, окно не зависает
+            self.view.setHtml(cards_html([("info", "Проверяю видеокарту…", "Запрашиваю nvidia-smi, это займёт секунду.")]))
+            self._probe = BgFunc(detect_gpu)           # без родителя: поток доживает сам, даже если окно уже закрыто
+            self._probe.result.connect(lambda _g: self._fill())
+            self._probe.start()
+            return
         cards = []
         if g.get("found"):
             cards.append(("ok", f"Найдена видеокарта Nvidia: {g['name']}",
@@ -172,88 +219,43 @@ class GpuHelpDialog(QDialog):
 
 
 # --------------------------------------------------------------------------- примеры кода
+SNIPPET_DETECT_PY = '# Запуск ONNX-модели YOLO без PyTorch: детекция, сегментация, повёрнутые рамки, ключевые точки, классификация.\n# Задача, названия классов и размер входа читаются из самой модели.\n#   pip install onnxruntime opencv-python numpy\n#   python detect.py photo.jpg\nimport ast\nimport sys\n\nimport cv2\nimport numpy as np\nimport onnxruntime as ort\n\nMODEL = "@MODEL@"\nNAMES = @NAMES@                                  # запасной список: если в модели записаны названия, берутся они\nCONF, IOU = 0.25, 0.45\n\nwith open(MODEL, "rb") as f:                      # через байты: работает и с кириллицей в пути\n    sess = ort.InferenceSession(f.read(), providers=["CPUExecutionProvider"])\ninp = sess.get_inputs()[0]\nSIZE = tuple(inp.shape[2:4]) if all(isinstance(v, int) for v in inp.shape[2:4]) else (@IMGSZ@, @IMGSZ@)\nmeta = sess.get_modelmeta().custom_metadata_map or {}\nTASK = meta.get("task")\nif "names" in meta:\n    _n = ast.literal_eval(meta["names"])\n    NAMES = [_n[k] for k in sorted(_n)] if isinstance(_n, dict) else list(_n)\nKPT = tuple(ast.literal_eval(meta["kpt_shape"])) if "kpt_shape" in meta else (17, 3)\n\n\ndef letterbox(img, size):\n    h, w = img.shape[:2]\n    r = min(size / h, size / w)\n    nh, nw = int(round(h * r)), int(round(w * r))\n    canvas = np.full((size, size, 3), 114, np.uint8)\n    top, left = (size - nh) // 2, (size - nw) // 2\n    canvas[top:top + nh, left:left + nw] = cv2.resize(img, (nw, nh))\n    return canvas, r, left, top\n\n\ndef mask_polygon(coef, protos, box, lbinfo, wh):\n    """Контур маски объекта (сегментация): коэффициенты x прототипы -> сигмоида -> обрезка по рамке -> контур."""\n    left, top, r = lbinfo\n    W, H = wh\n    nm, mh, mw = protos.shape\n    m = 1.0 / (1.0 + np.exp(-(coef @ protos.reshape(nm, -1)).reshape(mh, mw)))\n    m = cv2.resize(m, (SIZE[1], SIZE[0]))\n    x1, y1, x2, y2 = [max(0, int(round(v))) for v in box]\n    crop = np.zeros_like(m)\n    crop[y1:y2, x1:x2] = m[y1:y2, x1:x2]\n    nw, nh = int(round(W * r)), int(round(H * r))\n    crop = crop[int(round(top)):int(round(top)) + nh, int(round(left)):int(round(left)) + nw]\n    if crop.size == 0:\n        return None\n    mask = (cv2.resize(crop, (W, H)) > 0.5).astype(np.uint8)\n    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)\n    if not cnts:\n        return None\n    c = max(cnts, key=cv2.contourArea)\n    c = cv2.approxPolyDP(c, 0.002 * cv2.arcLength(c, True), True)\n    return [(float(x), float(y)) for x, y in c.reshape(-1, 2)] if len(c) >= 3 else None\n\n\ndef detect(img):\n    """-> список словарей: name, conf, box (x1, y1, x2, y2) и, смотря по задаче, polygon / points."""\n    H, W = img.shape[:2]\n    lb, r, left, top = letterbox(img, SIZE[0])\n    blob = cv2.dnn.blobFromImage(lb, 1 / 255.0, (SIZE[1], SIZE[0]), swapRB=True).astype(np.float32)\n    outs = sess.run(None, {inp.name: blob})\n    task = TASK or ("segment" if len(outs) > 1 and outs[1].ndim == 4 else "classify" if outs[0].ndim == 2 else "detect")\n    nm = lambda c: NAMES[c] if 0 <= c < len(NAMES) else str(c)  # noqa: E731\n    if task == "classify":\n        p = outs[0].reshape(-1)\n        k = int(p.argmax())\n        return [{"name": nm(k), "conf": float(p[k]), "box": (0, 0, W, H)}] if p[k] >= CONF else []\n    o = outs[0][0]\n    protos = outs[1][0] if task == "segment" else None\n    extra = {"segment": protos.shape[0] if protos is not None else 32, "pose": KPT[0] * KPT[1], "obb": 1}.get(task, 0)\n    chan = 4 + len(NAMES) + extra\n    if o.shape[0] == chan and o.shape[1] != chan:\n        o = o.T                                   # (4 + классы + доп., кандидаты) -> (кандидаты, ...)\n    elif o.shape[1] != chan and o.shape[0] < o.shape[1]:\n        o = o.T\n    n_cls = o.shape[1] - 4 - extra\n    sc = o[:, 4:4 + n_cls]\n    cls, conf = sc.argmax(1), sc.max(1)\n    keep = conf >= CONF\n    o, cls, conf = o[keep], cls[keep], conf[keep]\n    if not len(o):\n        return []\n    cx, cy, w, h = o[:, 0], o[:, 1], o[:, 2], o[:, 3]\n    off = cls * 10000.0                           # NMS отдельно по классам\n    if task == "obb":\n        rects = [((float(x + oo), float(y)), (float(a), float(b)), float(np.degrees(t))) for x, y, a, b, t, oo in zip(cx, cy, w, h, o[:, 4 + n_cls], off)]\n        idx = cv2.dnn.NMSBoxesRotated(rects, conf.astype(float).tolist(), CONF, IOU)\n    else:\n        rects = [[float(x - a / 2 + oo), float(y - b / 2), float(a), float(b)] for x, y, a, b, oo in zip(cx, cy, w, h, off)]\n        idx = cv2.dnn.NMSBoxes(rects, conf.astype(float).tolist(), CONF, IOU)\n    result = []\n    for k in np.array(idx).reshape(-1).astype(int):\n        x1, y1, x2, y2 = cx[k] - w[k] / 2, cy[k] - h[k] / 2, cx[k] + w[k] / 2, cy[k] + h[k] / 2\n        d = {"name": nm(int(cls[k])), "conf": float(conf[k]), "box": ((x1 - left) / r, (y1 - top) / r, (x2 - left) / r, (y2 - top) / r)}\n        if task == "segment":\n            d["polygon"] = mask_polygon(o[k, 4 + n_cls:], protos, (x1, y1, x2, y2), (left, top, r), (W, H))\n        elif task == "pose":\n            kp = o[k, 4 + n_cls:].reshape(KPT)\n            d["points"] = [((x - left) / r, (y - top) / r, float(v[0]) if len(v) else 1.0) for x, y, *v in kp]\n        elif task == "obb":\n            q = cv2.boxPoints(((float(cx[k]), float(cy[k])), (float(w[k]), float(h[k])), float(np.degrees(o[k, 4 + n_cls]))))\n            d["polygon"] = [((x - left) / r, (y - top) / r) for x, y in q]\n            xs, ys = [p[0] for p in d["polygon"]], [p[1] for p in d["polygon"]]\n            d["box"] = (min(xs), min(ys), max(xs), max(ys))\n        result.append(d)\n    return result\n\n\ndef draw(img, dets):\n    for d in dets:\n        x1, y1, x2, y2 = [int(v) for v in d["box"]]\n        if d.get("polygon"):\n            cv2.polylines(img, [np.array(d["polygon"], np.int32).reshape(-1, 1, 2)], True, (0, 255, 0), 2)\n        else:\n            cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 2)\n        for x, y, v in d.get("points", []):\n            if v >= 0.5:\n                cv2.circle(img, (int(x), int(y)), 3, (0, 0, 255), -1)\n        cv2.putText(img, f"{d[\'name\']} {d[\'conf\']:.2f}", (x1, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)\n    return img\n\n\nif __name__ == "__main__":\n    img = cv2.imread(sys.argv[1])\n    dets = detect(img)\n    for d in dets:\n        print(d["name"], round(d["conf"], 2), [round(v) for v in d["box"]])\n    cv2.imwrite("result.jpg", draw(img, dets))\n'
+
+
 def snippets(weights_name: str, names: list[str], imgsz: int = 640) -> dict[str, str]:
     base = weights_name.rsplit(".", 1)[0]
-    nm = repr(list(names))
     ultra = f'''# pip install ultralytics
 from ultralytics import YOLO
 
 model = YOLO("{weights_name}")                 # .pt или .onnx
 results = model.predict("photo.jpg", conf=0.25, imgsz={imgsz})
 for r in results:
-    for b in r.boxes:
-        print(model.names[int(b.cls)], round(float(b.conf), 2), [round(v) for v in b.xyxy[0].tolist()])
-    r.save("result.jpg")                      # картинка с нарисованными рамками
+    if r.probs is not None:                    # классификация: класс всего кадра
+        print(model.names[int(r.probs.top1)], round(float(r.probs.top1conf), 2))
+    elif r.obb is not None:                    # повёрнутые рамки
+        for b in r.obb:
+            print(model.names[int(b.cls)], round(float(b.conf), 2), b.xyxyxyxy[0].tolist())
+    else:                                      # рамки (для сегментации маски - r.masks.xy, для поз точки - r.keypoints.xy)
+        for b in r.boxes:
+            print(model.names[int(b.cls)], round(float(b.conf), 2), [round(v) for v in b.xyxy[0].tolist()])
+    r.save("result.jpg")                      # картинка с нарисованными результатами
 '''
-    cv = f'''# Запуск ONNX-модели YOLO (детекция) без PyTorch.   pip install opencv-python numpy
-# python detect.py photo.jpg
-import sys
-
+    cv = SNIPPET_DETECT_PY.replace("@MODEL@", base + ".onnx").replace("@NAMES@", repr(list(names))).replace("@IMGSZ@", str(imgsz))
+    cam = '''# Камера в реальном времени (на базе detect.py из соседней вкладки).   Выход - клавиша Q
 import cv2
-import numpy as np
-
-MODEL = "{base}.onnx"
-NAMES = {nm}
-IMGSZ, CONF, IOU = {imgsz}, 0.25, 0.45
-
-with open(MODEL, "rb") as f:                  # через байты: работает и с кириллицей в пути
-    net = cv2.dnn.readNetFromONNX(np.frombuffer(f.read(), np.uint8))
-
-
-def letterbox(img, size):
-    h, w = img.shape[:2]
-    r = min(size / h, size / w)
-    nh, nw = int(round(h * r)), int(round(w * r))
-    canvas = np.full((size, size, 3), 114, np.uint8)
-    top, left = (size - nh) // 2, (size - nw) // 2
-    canvas[top:top + nh, left:left + nw] = cv2.resize(img, (nw, nh))
-    return canvas, r, left, top
-
-
-def detect(img):
-    lb, r, left, top = letterbox(img, IMGSZ)
-    net.setInput(cv2.dnn.blobFromImage(lb, 1 / 255.0, (IMGSZ, IMGSZ), swapRB=True))
-    out = net.forward()[0].T                    # (кандидаты, 4 + число классов)
-    scores = out[:, 4:]
-    cls, conf = scores.argmax(1), scores.max(1)
-    keep = conf >= CONF
-    out, cls, conf = out[keep], cls[keep], conf[keep]
-    boxes = np.c_[out[:, 0] - out[:, 2] / 2, out[:, 1] - out[:, 3] / 2, out[:, 2], out[:, 3]]   # x, y, w, h
-    result = []
-    if len(boxes):
-        for i in np.array(cv2.dnn.NMSBoxes(boxes.tolist(), conf.tolist(), CONF, IOU)).reshape(-1):
-            x, y, w, h = boxes[i]
-            x1, y1 = (x - left) / r, (y - top) / r
-            result.append((NAMES[cls[i]], float(conf[i]), (x1, y1, x1 + w / r, y1 + h / r)))
-    return result
-
-
-if __name__ == "__main__":
-    img = cv2.imread(sys.argv[1])
-    for name, conf, (x1, y1, x2, y2) in detect(img):
-        print(f"{{name}} {{conf:.2f}} ({{x1:.0f}}, {{y1:.0f}}, {{x2:.0f}}, {{y2:.0f}})")
-        cv2.rectangle(img, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0), 2)
-        cv2.putText(img, f"{{name}} {{conf:.2f}}", (int(x1), max(12, int(y1) - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-    cv2.imwrite("result.jpg", img)
-'''
-    cam = f'''# Камера в реальном времени (на базе detect.py из соседней вкладки).   Выход - клавиша Q
-import cv2
-from detect import detect
+from detect import detect, draw
 
 cap = cv2.VideoCapture(0)
 while cap.isOpened():
     ok, frame = cap.read()
     if not ok:
         break
-    for name, conf, (x1, y1, x2, y2) in detect(frame):
-        cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0), 2)
-        cv2.putText(frame, f"{{name}} {{conf:.2f}}", (int(x1), max(12, int(y1) - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-    cv2.imshow("model", frame)
+    cv2.imshow("model", draw(frame, detect(frame)))
     if cv2.waitKey(1) & 0xFF == ord("q"):
         break
 cap.release()
 '''
-    return {"Python · ultralytics": ultra, "Python · OpenCV (ONNX)": cv, "Python · камера": cam}
+    return {"Python · ultralytics": ultra, "Python · ONNX (onnxruntime)": cv, "Python · камера": cam}
 
 
 class CodeSnippetsDialog(QDialog):
@@ -280,8 +282,8 @@ class CodeSnippetsDialog(QDialog):
             self.boxes[title] = ed
         lay.addWidget(self.tabs, 1)
         note = QLabel("<span style='color:#8b92a1'>Для C++, C#, Java и мобильных платформ используйте тот же ONNX-файл: "
-                      "алгоритм подготовки картинки (letterbox, нормализация 0..1, RGB) и разбора ответа (кандидаты → NMS) "
-                      "остаётся тем же, что в скрипте на вкладке OpenCV.</span>")
+                      "алгоритм подготовки картинки (letterbox, нормализация 0..1, RGB) и разбора ответа (кандидаты → NMS, маски, точки) "
+                      "остаётся тем же, что в скрипте на вкладке ONNX.</span>")
         note.setWordWrap(True)
         lay.addWidget(note)
 
