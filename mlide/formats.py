@@ -5,6 +5,7 @@ import json
 import math
 import random
 import shutil
+import stat
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -396,6 +397,20 @@ def _check_model_init_directory(directory: Path):
         raise ValueError("В папке экспорта уже есть каталог model_init. Выберите другую папку экспорта.")
 
 
+def _remove_readonly_export_entry(remove, name, error):
+    path = Path(name)
+    if not isinstance(error[1], PermissionError) or path.is_symlink():
+        return
+    try:
+        info = path.stat()
+        if path.is_file() and info.st_nlink > 1:
+            return
+        path.chmod(info.st_mode | stat.S_IWRITE)
+        remove(name)
+    except OSError:
+        pass
+
+
 def _publish_export(stage: Path, destination: Path, fmt: str):
     """Keep simultaneous publications to the same folder from interfering."""
     from PySide6.QtCore import QLockFile
@@ -474,7 +489,7 @@ def _replace_export_entries(stage: Path, destination: Path, fmt: str):
         raise
     finally:
         if not keep_backup:
-            shutil.rmtree(backup, ignore_errors=True)
+            shutil.rmtree(backup, onerror=_remove_readonly_export_entry)
 
 
 def export_dataset(project: Project, o: ExportOptions, progress=lambda i, n, m: True, *, cancel=None):

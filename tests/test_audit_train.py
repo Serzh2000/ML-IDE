@@ -8,13 +8,15 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from runpy import run_path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from PySide6.QtCore import QCoreApplication, QEvent, QProcess, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QProcess, QTimer, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 app = QApplication.instance() or QApplication([])
@@ -329,6 +331,54 @@ def test_find_csv_empty_folder():
 
     with _managed_dialog(learn.TrainDialog(Project())) as dlg:
         assert dlg._find_csv() is None
+
+
+def test_training_window_close_and_escape_cancel_pending_scan():
+    from mlide.model import Project
+
+    for use_escape in (False, True):
+        entered, release = Event(), Event()
+
+        def delayed_scan(_folder):
+            entered.set()
+            release.wait(5)
+
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "runs").mkdir()
+            project = Project()
+            project.export["out_dir"] = folder
+            with patch.object(learn, "find_latest_csv", side_effect=delayed_scan), \
+                    _managed_dialog(learn.TrainDialog(project)) as dlg:
+                try:
+                    dlg.show()
+                    assert dlg.isVisible() and entered.wait(5)
+                    assert dlg._scan_th.isRunning()
+                    if use_escape:
+                        QTest.keyClick(dlg, Qt.Key.Key_Escape)
+                    else:
+                        assert dlg.close()
+                    assert not dlg.isVisible() and dlg._scan_th.cancelled
+                finally:
+                    release.set()
+
+
+def test_training_window_stays_available_while_process_runs():
+    from mlide.model import Project
+
+    with _managed_dialog(learn.TrainDialog(Project())) as dlg:
+        rejected = Mock()
+        dlg.rejected.connect(rejected)
+        dlg.proc = SimpleNamespace(state=lambda: QProcess.Running)
+        try:
+            dlg.show()
+            dlg.close()
+            assert dlg.running and not dlg.isVisible()
+            dlg.show()
+            QTest.keyClick(dlg, Qt.Key.Key_Escape)
+            assert dlg.running and not dlg.isVisible()
+            rejected.assert_not_called()
+        finally:
+            dlg.proc = None
 
 
 def test_resume_dialog_uses_selected_run():

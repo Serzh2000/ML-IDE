@@ -452,6 +452,7 @@ def test_cancelled_or_busy_publish_keeps_previous_outputs():
         project = build_project(root / "source", n=4)
         out = root / "export"
         export_dataset(project, opts(out, "ultra_det"))
+        (out / "data.yaml").chmod(0o444)
         before = {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
         changes = opts(out, "ultra_det", train=1, val=0)
         try:
@@ -474,6 +475,8 @@ def test_cancelled_or_busy_publish_keeps_previous_outputs():
         finally:
             lock.unlock()
         assert {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+        export_dataset(project, changes)
+        assert not list(root.glob(".mlide-old-*"))
 
 
 ALL = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

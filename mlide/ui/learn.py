@@ -868,10 +868,17 @@ class TrainDialog(QDialog):
             self.hide()            # обучение продолжается в фоне; окно можно открыть снова из меню
             e.ignore()
         else:
-            th = getattr(self, "_scan_th", None)
-            if th is not None:
-                th.cancelled = True                     # поиск результатов отменён: ответ не придёт в закрытое окно
+            self._cancel_scan()
             super().closeEvent(e)
 
+    def _cancel_scan(self):
+        th = getattr(self, "_scan_th", None)
+        if th is not None:
+            th.cancelled = True
+
     def reject(self):
-        self.close()
+        if self.running:
+            self.hide()
+            return
+        self._cancel_scan()
+        super().reject()
