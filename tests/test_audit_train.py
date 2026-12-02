@@ -5,6 +5,7 @@ import tempfile as _tf
 os.environ.setdefault("MLIDE_SETTINGS_FILE", os.path.join(_tf.mkdtemp(prefix="mlide_set_"), "s.ini"))   # не трогать реальные настройки
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from runpy import run_path
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from PySide6.QtCore import QCoreApplication, QEvent, QProcess, QTimer
 from PySide6.QtWidgets import QApplication
 
 app = QApplication.instance() or QApplication([])
@@ -21,6 +23,40 @@ from mlide import formats as F
 from mlide.ui import learn
 from mlide.ui.compare_dialog import CompareDialog, RunInfo
 from mlide.ui import help_dialogs as H
+
+
+def _drain_qt():
+    app.processEvents()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def _join_scans(last_scan=None):
+    workers = set(learn._LIVE_THREADS)
+    if last_scan is not None:
+        workers.add(last_scan)
+    for worker in workers:
+        worker.cancelled = True
+    for worker in workers:
+        assert worker.wait(5000), "Training results scan did not finish"
+    _drain_qt()
+    assert not learn._LIVE_THREADS, "Training results scans were not released"
+
+
+@contextmanager
+def _managed_dialog(dialog):
+    try:
+        yield dialog
+    finally:
+        for timer in dialog.findChildren(QTimer):
+            timer.stop()
+        for process in dialog.findChildren(QProcess):
+            if process.state() != QProcess.NotRunning:
+                process.kill()
+                assert process.waitForFinished(5000), "Training test subprocess did not finish"
+        dialog.close()
+        _join_scans(getattr(dialog, "_scan_th", None))
+        dialog.deleteLater()
+        _drain_qt()
 
 
 def test_sizes():
@@ -40,12 +76,12 @@ def test_sizes():
 def test_export_dialog_sizes():
     from mlide.model import Project
     from mlide.ui.dialogs import ExportDialog
-    dlg = ExportDialog(Project())
-    dlg.family.setCurrentText("YOLOv9")
-    assert [dlg.size.itemText(i) for i in range(dlg.size.count())] == ["t", "s", "m", "c", "e"]
-    assert dlg.size.currentText() == "t"
-    dlg.family.setCurrentText("YOLO11")
-    assert dlg.size.currentText() == "n" and dlg.size.count() == 5
+    with _managed_dialog(ExportDialog(Project())) as dlg:
+        dlg.family.setCurrentText("YOLOv9")
+        assert [dlg.size.itemText(i) for i in range(dlg.size.count())] == ["t", "s", "m", "c", "e"]
+        assert dlg.size.currentText() == "t"
+        dlg.family.setCurrentText("YOLO11")
+        assert dlg.size.currentText() == "n" and dlg.size.count() == 5
 
 
 def test_training_initialization_and_rtdetr_sources():
@@ -93,24 +129,24 @@ def test_export_dialog_initialization_modes():
     from mlide.model import Project
     from mlide.ui.dialogs import ExportDialog
 
-    dlg = ExportDialog(Project())
-    dlg.family.setCurrentText("RT-DETR")
-    assert [dlg.size.itemText(i) for i in range(dlg.size.count())] == ["l", "x"]
-    dlg.model_init.setCurrentIndex(dlg.model_init.findData("checkpoint"))
-    assert dlg.model_path.isEnabled() and not dlg.size.isEnabled()
-    dlg.model_path.setText("custom.pt")
-    dlg.model_init.setCurrentIndex(dlg.model_init.findData("scratch"))
-    assert dlg.model_path.text() == "" and dlg.size.isEnabled() and not dlg.freeze.isEnabled()
-    dlg.model_path.setText("custom.yaml")
-    assert not dlg.size.isEnabled()
-    dlg.model_init.setCurrentIndex(dlg.model_init.findData("checkpoint"))
-    assert dlg.model_path.text() == "custom.pt"
-    dlg.fmt.setCurrentIndex(dlg.fmt.findData("ultra_seg"))
-    assert dlg.family.currentText() == "YOLO11"
-    assert not dlg.family.model().item(dlg.family.findText("RT-DETR")).isEnabled()
-    dlg.fmt.setCurrentIndex(dlg.fmt.findData("ultra_sem"))
-    assert dlg.family.currentText() == "YOLO26"
-    assert not dlg.family.model().item(dlg.family.findText("YOLO11")).isEnabled()
+    with _managed_dialog(ExportDialog(Project())) as dlg:
+        dlg.family.setCurrentText("RT-DETR")
+        assert [dlg.size.itemText(i) for i in range(dlg.size.count())] == ["l", "x"]
+        dlg.model_init.setCurrentIndex(dlg.model_init.findData("checkpoint"))
+        assert dlg.model_path.isEnabled() and not dlg.size.isEnabled()
+        dlg.model_path.setText("custom.pt")
+        dlg.model_init.setCurrentIndex(dlg.model_init.findData("scratch"))
+        assert dlg.model_path.text() == "" and dlg.size.isEnabled() and not dlg.freeze.isEnabled()
+        dlg.model_path.setText("custom.yaml")
+        assert not dlg.size.isEnabled()
+        dlg.model_init.setCurrentIndex(dlg.model_init.findData("checkpoint"))
+        assert dlg.model_path.text() == "custom.pt"
+        dlg.fmt.setCurrentIndex(dlg.fmt.findData("ultra_seg"))
+        assert dlg.family.currentText() == "YOLO11"
+        assert not dlg.family.model().item(dlg.family.findText("RT-DETR")).isEnabled()
+        dlg.fmt.setCurrentIndex(dlg.fmt.findData("ultra_sem"))
+        assert dlg.family.currentText() == "YOLO26"
+        assert not dlg.family.model().item(dlg.family.findText("YOLO11")).isEnabled()
 
 
 def test_export_copies_checkpoint_and_removes_previous_copy_on_new_training_script():
@@ -230,7 +266,7 @@ def test_compare_cls():
     S2 = {"epoch": [1.0, 2.0], "map50": [None, None], "map": [None, None], "acc": [0.4, 0.6], "p": [None] * 2, "r": [None] * 2}
     r1, r2 = _run(S1, name="a"), _run(S2, name="b")
     r1.best_i = r2.best_i = 1
-    d = CompareDialog.__new__(CompareDialog)
+    d = SimpleNamespace(_f3=CompareDialog._f3)
     cards = CompareDialog._verdict(d, [r1, r2])
     assert "top-1" in cards[0][2] and "0.800" in cards[0][2], cards
     one = CompareDialog._verdict(d, [r1])
@@ -240,17 +276,16 @@ def test_compare_cls():
 
 
 def test_log_feed_and_stop():
-    dlg = learn.TrainDialog.__new__(learn.TrainDialog)
-    from PySide6.QtWidgets import QDialog, QPlainTextEdit
-    QDialog.__init__(dlg)
-    dlg.log = QPlainTextEdit()
-    dlg._tail, dlg._head, dlg._cr_open = "", [], False
-    dlg._feed_log("Downloading https://x/y.pt\nEpoch 1  10%\r")
-    dlg._feed_log("Epoch 1  50%\rEpoch 1 100%\nline spl")
-    dlg._feed_log("it\n")
-    lines = dlg.log.toPlainText().splitlines()
-    assert lines == ["Downloading https://x/y.pt", "Epoch 1 100%", "line split"], lines
-    assert dlg._head[0].startswith("Downloading")
+    from mlide.model import Project
+
+    with _managed_dialog(learn.TrainDialog(Project())) as dlg:
+        dlg._tail, dlg._head, dlg._cr_open = "", [], False
+        dlg._feed_log("Downloading https://x/y.pt\nEpoch 1  10%\r")
+        dlg._feed_log("Epoch 1  50%\rEpoch 1 100%\nline spl")
+        dlg._feed_log("it\n")
+        lines = dlg.log.toPlainText().splitlines()
+        assert lines == ["Downloading https://x/y.pt", "Epoch 1 100%", "line split"], lines
+        assert dlg._head[0].startswith("Downloading")
 
 
 def test_export_failed_card():
@@ -261,26 +296,22 @@ def test_export_failed_card():
 def test_torch_state_and_gpu_flag():
     assert H.torch_cuda_state("") == "unknown"
     assert H.torch_cuda_state(r"Z:\no\such\python.exe") == "unknown"
-    with patch.object(H, "cached_gpu", return_value={"found": False}):
-        dlg = H.GpuHelpDialog(python="py-test")
-    assert dlg.py.text() == "py-test"
-    dlg.close()
+    with patch.object(H, "cached_gpu", return_value={"found": False}), _managed_dialog(H.GpuHelpDialog(python="py-test")) as dlg:
+        assert dlg.py.text() == "py-test"
 
 
 def test_find_csv_empty_folder():
-    dlg = learn.TrainDialog.__new__(learn.TrainDialog)
-    from PySide6.QtWidgets import QDialog, QLineEdit
-    QDialog.__init__(dlg)
-    dlg.folder = QLineEdit("")
-    assert dlg._find_csv() is None
+    from mlide.model import Project
+
+    with _managed_dialog(learn.TrainDialog(Project())) as dlg:
+        assert dlg._find_csv() is None
 
 
 def test_resume_dialog_uses_selected_run():
     from mlide.model import Project
 
-    dlg = learn.TrainDialog(Project())
-    dlg.py.setText(sys.executable)
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory() as folder, _managed_dialog(learn.TrainDialog(Project())) as dlg:
+        dlg.py.setText(sys.executable)
         export = Path(folder)
         (export / "train.py").touch()
         run = export / "runs" / "resume test"
@@ -308,7 +339,6 @@ def test_resume_dialog_uses_selected_run():
         (actual / "results.csv").touch()
         dlg.poll(force=True)
         assert dlg._poll_apply.call_args.args[0] == actual / "results.csv"
-    dlg.close()
 
 
 def test_resume_worker_restores_checkpoint():
@@ -342,7 +372,11 @@ def test_resume_worker_restores_checkpoint():
 
 
 if __name__ == "__main__":
-    for n, f in list(globals().items()):
-        if n.startswith("test_"):
-            f()
+    try:
+        for n, f in list(globals().items()):
+            if n.startswith("test_"):
+                f()
+    finally:
+        _join_scans()
+        app.shutdown()
     print("ALL OK")
