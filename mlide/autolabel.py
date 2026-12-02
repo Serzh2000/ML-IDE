@@ -197,6 +197,8 @@ class OnnxYolo:
             self.size = ms or (_round32(imgsz), _round32(imgsz))
         self.imgsz = self.size[0]
         self.task = (meta.get("task") or "").lower() or None
+        model_id = " ".join((meta.get("head", ""), meta.get("description", ""))).lower().replace("-", "")
+        self.rtdetr = self.task == "detect" and "rtdetr" in model_id
         self.end2end = meta.get("end2end", "").strip().lower() == "true"
         try:
             args = ast.literal_eval(meta.get("args", "{}"))
@@ -239,8 +241,7 @@ class OnnxYolo:
                 kind = "e2e"
         return kind
 
-    def predict(self, img, conf=0.25, iou=0.45):
-        H, W = img.shape[:2]
+    def _forward(self, img):
         sh, sw = self.size
         if img.ndim == 2:
             img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
@@ -248,6 +249,8 @@ class OnnxYolo:
             img = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
         if self._cls_pre:                                          # классификация: масштаб + центральная обрезка, без серых полей
             lb, r, left, top = _center_crop_resize(img, (sh, sw)), 1.0, 0, 0
+        elif self.rtdetr:                                          # RT-DETR uses scale-fill and normalized coordinates
+            lb, r, left, top = cv2.resize(img, (sw, sh)), 1.0, 0, 0
         else:                                                       # сразу в (sh, sw): r/left/top согласованы с реальным входом
             lb, r, left, top = _letterbox(img, (sh, sw))
         blob = cv2.dnn.blobFromImage(lb, 1 / 255.0, (sw, sh), swapRB=True)
@@ -256,6 +259,15 @@ class OnnxYolo:
         blob = blob.astype(np.float16 if self.fp16 else np.float32)
         outs = [np.asarray(x, dtype=np.float32) if getattr(x, "dtype", None) == np.float16 else x
                 for x in self.sess.run(None, {self.input_name: blob})]
+        return outs, (r, left, top)
+
+    def predict(self, img, conf=0.25, iou=0.45):
+        if self.task == "semantic":
+            raise ValueError("Для семантической модели выберите просмотр маски или оценку по пикселям.")
+        H, W = img.shape[:2]
+        outs, (r, left, top) = self._forward(img)
+        if self.rtdetr:
+            return self._rtdetr_detections(outs[0], conf, W, H)
         kind = self._kind(outs)
         if kind == "cls":
             p = np.asarray(outs[0]).reshape(-1)
@@ -335,6 +347,62 @@ class OnnxYolo:
                                            protos, (left, top, r), (W, H)))
         return res
 
+    def _rtdetr_detections(self, output, conf, width, height):
+        rows = np.asarray(output)
+        if rows.ndim != 3 or rows.shape[0] != 1:
+            raise RuntimeError(f"Unsupported RT-DETR ONNX prediction shape: {rows.shape}")
+        rows = rows[0]
+        if rows.shape[1] == 6:
+            scores, classes = rows[:, 4], rows[:, 5]
+        elif self.names and rows.shape[1] == 4 + len(self.names) and len(self.names) != 2:
+            # Earlier Ultralytics versions exported one score per class for every query.
+            scores, classes = rows[:, 4:].max(axis=1), rows[:, 4:].argmax(axis=1)
+        else:
+            raise RuntimeError(f"Unsupported RT-DETR ONNX prediction shape: {rows.shape}")
+        selected = np.flatnonzero((scores > conf) & np.isfinite(scores) & np.isfinite(classes))
+        selected = selected[np.argsort(-scores[selected], kind="stable")[:300]]
+        result = []
+        for i in selected:
+            x, y, w, h = rows[i, :4]
+            if not np.isfinite(rows[i, :4]).all() or w <= 0 or h <= 0:
+                continue
+            box = ((x - w / 2) * width, (y - h / 2) * height, (x + w / 2) * width, (y + h / 2) * height)
+            result.append(self._mk(int(classes[i]), float(scores[i]), box, width, height))
+        return result
+
+    def predict_mask(self, img):
+        """Return the semantic class ID of every pixel in the original image."""
+        if self.task != "semantic":
+            raise ValueError("Для оценки по пикселям нужна модель семантической сегментации.")
+        outs, (ratio, left, top) = self._forward(img)
+        sh, sw = self.size
+        height, width = img.shape[:2]
+        bottom = top + min(sh, max(1, round(height * ratio)))
+        right = left + min(sw, max(1, round(width * ratio)))
+
+        def resize_plane(plane, interpolation):
+            plane = np.asarray(plane, dtype=np.float32)
+            if plane.shape != (sh, sw):
+                plane = cv2.resize(plane, (sw, sh), interpolation=interpolation)
+            unpadded = plane[top:bottom, left:right]
+            return cv2.resize(unpadded, (width, height), interpolation=interpolation)
+
+        values = np.asarray(outs[0])
+        if values.ndim == 3 and values.shape[0] == 1:
+            return resize_plane(values[0], cv2.INTER_NEAREST).astype(np.int32)
+        if values.ndim != 4 or values.shape[0] != 1 or not values.shape[1]:
+            raise RuntimeError(f"Unsupported semantic ONNX prediction shape: {values.shape}")
+        best = resize_plane(values[0, 0], cv2.INTER_LINEAR)
+        if values.shape[1] == 1:
+            return (best > 0).astype(np.int32)
+        mask = np.zeros((height, width), dtype=np.int32)
+        for class_id, plane in enumerate(values[0, 1:], 1):
+            score = resize_plane(plane, cv2.INTER_LINEAR)
+            better = score > best
+            mask[better] = class_id
+            best[better] = score[better]
+        return mask
+
     def _decode_object(self, kind, cls, score, coords, extra, protos, letterbox, image_size):
         """Convert network-space coordinates and task extras to one detection."""
         left, top, ratio = letterbox
@@ -406,10 +474,13 @@ class UltralyticsModel:
                                "Run:  pip install ultralytics\n"
                                "or export your model to ONNX and use the .onnx file.") from e
         self.model = YOLO(str(path))
+        self.task = self.model.task
         self.imgsz = imgsz
         self.names = self.model.names
 
     def predict(self, img, conf=0.25, iou=0.45):
+        if self.task == "semantic":
+            raise ValueError("Для семантической модели выберите просмотр маски или оценку по пикселям.")
         res = self.model.predict(img, conf=conf, iou=iou, imgsz=self.imgsz, verbose=False)[0]
         dets = []
         H, W = img.shape[:2]
@@ -444,6 +515,15 @@ class UltralyticsModel:
                 d.kps = [[float(x), float(y), (2 if (len(k) < 3 or k[2] >= 0.5) else 0)] for k in kp_all[j] for x, y in [k[:2]]]
             dets.append(d)
         return dets
+
+    def predict_mask(self, img):
+        if self.task != "semantic":
+            raise ValueError("Для оценки по пикселям нужна модель семантической сегментации.")
+        result = self.model.predict(img, imgsz=self.imgsz, verbose=False)[0]
+        data = result.semantic_mask
+        if data is None:
+            raise RuntimeError("Semantic model returned no pixel map")
+        return data.data.cpu().numpy().astype(np.int32, copy=False)
 
 
 def model_names(path) -> list | None:

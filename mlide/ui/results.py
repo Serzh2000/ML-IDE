@@ -7,7 +7,7 @@ import csv
 import re
 from pathlib import Path
 
-import cv2
+import numpy as np
 import yaml
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
@@ -17,8 +17,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDoubleSpinBox, QFileDialog, 
 
 from .. import autolabel, imgio
 from .. import knowledge as K
-from ..model import PALETTE
-from .dialogs import bgr_to_qpixmap, hex_to_bgr
+from .dialogs import bgr_to_qpixmap
 from .learn import BgFunc, LineChart, cards_html, fill_quality_chart
 
 EXPLAIN_IMG = {
@@ -246,18 +245,22 @@ class ResultsDialog(QDialog):
         if not n:
             return "Файл результатов пуст."
         fit = [(f, i) for i, f in enumerate(K.fitness(S))]
-        bi = max(fit)[1]            # так Ultralytics выбирает эпоху для best.pt (для классификации - по точности)
+        bi = max(fit)[1]
+        if any(v is not None for v in S.get("miou", [])):
+            metrics = [("miou", "mIoU"), ("pixel_acc", "Точность по пикселям")]
+        elif any(v is not None for v in S.get("acc", [])):
+            metrics = [("acc", "top-1")]
+        else:
+            metrics = [("map50", "mAP50"), ("map", "mAP50-95"), ("p", "precision"), ("r", "recall")]
 
         def row(name, i):
-            return (f"<tr><td>{name}</td><td align='right'>{int(S['epoch'][i])}</td>"
-                    f"<td align='right'><b>{self._f(S['map50'][i])}</b></td><td align='right'>{self._f(S['map'][i])}</td>"
-                    f"<td align='right'>{self._f(S['p'][i])}</td><td align='right'>{self._f(S['r'][i])}</td></tr>")
+            cells = "".join(f"<td align='right'>{self._f(S[key][i])}</td>" for key, _ in metrics)
+            return f"<tr><td>{name}</td><td align='right'>{int(S['epoch'][i])}</td>{cells}</tr>"
 
         stopped = f" (завершено на эпохе {n} из {total})" if total and n < total else ""
+        headers = "".join(f"<th>{label}</th>" for _, label in metrics)
         return (f"<b>Эпох пройдено: {n}{' из ' + str(total) if total else ''}</b>{stopped}. "
-                "Лучшая модель (<code>best.pt</code>) - та, у которой выше сочетание mAP50 и mAP50-95."
-                "<table cellpadding='3'><tr><th align='left'>Версия</th><th>эпоха</th><th>mAP50</th>"
-                "<th>mAP50-95</th><th>precision</th><th>recall</th></tr>"
+                f"<table cellpadding='3'><tr><th align='left'>Версия</th><th>эпоха</th>{headers}</tr>"
                 + row("Лучшая (best.pt)", bi) + row("Последняя (last.pt)", n - 1) + "</table>")
 
     # ---------------------------------------------------------------- картинки
@@ -362,16 +365,27 @@ class ResultsDialog(QDialog):
         try:
             model = autolabel.load_model(m)
             img = imgio.imread(p)
+            if getattr(model, "task", None) == "semantic":
+                from ..semantic import mask_model_names
+                from .live_test import draw_semantic
+
+                mask = model.predict_mask(img)
+                names = mask_model_names(model.names)
+                names = names if isinstance(names, dict) else dict(enumerate(names))
+                self._test_pix = bgr_to_qpixmap(draw_semantic(img, mask, model.names))
+                self._fit_test()
+                classes, counts = np.unique(mask, return_counts=True)
+                summary = ", ".join(f"{names.get(i, i)} {count / mask.size:.1%}"
+                                    for i, count in zip(classes, counts) if i != 255)
+                self.test_info.setText("Доли пикселей по классам" + f" · {summary}")
+                return
             dets = model.predict(img, self.conf.value(), 0.45)
         except Exception as e:  # noqa
             QMessageBox.warning(self, "Проверка модели", f"{type(e).__name__}: {e}")
             return
         names = self._class_names()
-        palette = [hex_to_bgr(c) for c in PALETTE]
         counts, out = {}, img.copy()
-        th = max(2, round(max(out.shape[:2]) / 400))
         for d in dets:
-            col = palette[d.cls % len(palette)]
             nm = names[d.cls] if d.cls < len(names) else (d.name or str(d.cls))
             counts[nm] = counts.get(nm, 0) + 1
         from .live_test import draw_dets

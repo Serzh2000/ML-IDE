@@ -182,6 +182,26 @@ train small datasets on CPU, or upload the export folder to Google Colab / Kaggl
 
 > Your own labels: **Import folder** → create classes → draw boxes (`W`) or polygons (`P`).
 
+## Custom weights, training from scratch, and RT-DETR
+
+Choose **Initial weights** under **Dataset export**. The default uses the selected family's pretrained weights.
+**Fine-tune local .pt weights** starts a fresh run on the exported dataset. **Train from scratch** uses the built-in
+architecture or a selected `.yaml` file. Export copies the local weights or architecture to `model_init/` beside `train.py`.
+Use **Training → Resume from checkpoint** with the original `last.pt` to continue an interrupted run.
+
+For RT-DETR, choose the **Detection - Ultralytics** format and select **RT-DETR** size `l` or `x`. Standard bounding-box
+labels work here. The resulting `.pt` and Ultralytics ONNX models work in model evaluation, video preview, and auto-labeling.
+
+## Semantic segmentation
+
+Annotate regions with polygons and select **Semantic segmentation - Ultralytics (YOLO26-sem)**. Export writes indexed PNG
+labels to `masks/`. Unlabeled pixels use the background class, and the last polygon in annotation order wins an overlap.
+You can add a `background` class explicitly. Training requires an Ultralytics version with YOLO26 Semantic support.
+
+**Training results** charts mIoU and pixel accuracy. The photo and video previews display color masks. For independent
+testing, open a project with held-out labels and select **Semantic segmentation** under **Evaluate model on annotated project
+images** to see mIoU, pixel accuracy and per-class IoU.
+
 ## Train and evaluate an object tracker
 
 1. Prepare at least two different annotated videos, one subfolder per video. For **MOTChallenge**, put the numbered

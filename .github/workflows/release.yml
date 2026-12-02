@@ -30,6 +30,7 @@ jobs:
           python tests/test_startup.py
           python tests/test_tracking_workflow.py
           python tests/test_dataset_eval.py
+          python tests/test_semantic.py
       - name: Build exe
         shell: cmd
         run: |

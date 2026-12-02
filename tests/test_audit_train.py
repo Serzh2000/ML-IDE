@@ -48,6 +48,178 @@ def test_export_dialog_sizes():
     assert dlg.size.currentText() == "n" and dlg.size.count() == 5
 
 
+def test_training_initialization_and_rtdetr_sources():
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        out = root / "export"
+        out.mkdir()
+        checkpoint = root / "my model's best.PT"
+        checkpoint.write_bytes(b"custom weights")
+        checkpoint_name = checkpoint.with_suffix(".pt").name
+        architecture = root / "yolo11s-custom.yaml"
+        architecture.write_text("head: []\n", encoding="utf-8")
+
+        def generate(**options):
+            F.write_train_script(out, F.ExportOptions(**options))
+            code = (out / "train.py").read_text(encoding="utf-8")
+            compile(code, "train.py", "exec")
+            return code
+
+        code = generate(model_init="checkpoint", model_path=str(checkpoint))
+        assert checkpoint_name in code and "resume=False" in code and "pretrained=False" not in code
+        assert (out / "model_init" / checkpoint_name).read_bytes() == checkpoint.read_bytes()
+        code = generate(model_init="scratch", model_path=str(architecture), freeze=10)
+        assert architecture.name in code and "pretrained=False" in code and "freeze=10" not in code
+        assert (out / "model_init" / architecture.name).read_bytes() == architecture.read_bytes()
+        assert 'YOLO("yolov5s.yaml")' in generate(family="YOLOv5 (u)", size="s", model_init="scratch")
+        assert 'YOLO("yolo12n-seg.yaml")' in generate(fmt="ultra_seg", family="YOLO12", model_init="scratch")
+        assert 'RTDETR("rtdetr-l.pt")' in generate(family="RT-DETR")
+        assert 'RTDETR("rtdetr-x.yaml")' in generate(family="RT-DETR", size="x", model_init="scratch")
+        assert 'YOLO("yolo26n-sem.yaml")' in generate(fmt="ultra_sem", model_init="scratch")
+        for invalid in (
+            F.ExportOptions(fmt="ultra_seg", family="RT-DETR"),
+            F.ExportOptions(model_init="checkpoint", model_path=str(architecture)),
+            F.ExportOptions(model_init="scratch", model_path=str(checkpoint)),
+        ):
+            try:
+                F.validate_training_source(invalid)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"Invalid training source accepted: {invalid}")
+
+
+def test_export_dialog_initialization_modes():
+    from mlide.model import Project
+    from mlide.ui.dialogs import ExportDialog
+
+    dlg = ExportDialog(Project())
+    dlg.family.setCurrentText("RT-DETR")
+    assert [dlg.size.itemText(i) for i in range(dlg.size.count())] == ["l", "x"]
+    dlg.model_init.setCurrentIndex(dlg.model_init.findData("checkpoint"))
+    assert dlg.model_path.isEnabled() and not dlg.size.isEnabled()
+    dlg.model_path.setText("custom.pt")
+    dlg.model_init.setCurrentIndex(dlg.model_init.findData("scratch"))
+    assert dlg.model_path.text() == "" and dlg.size.isEnabled() and not dlg.freeze.isEnabled()
+    dlg.model_path.setText("custom.yaml")
+    assert not dlg.size.isEnabled()
+    dlg.model_init.setCurrentIndex(dlg.model_init.findData("checkpoint"))
+    assert dlg.model_path.text() == "custom.pt"
+    dlg.fmt.setCurrentIndex(dlg.fmt.findData("ultra_seg"))
+    assert dlg.family.currentText() == "YOLO11"
+    assert not dlg.family.model().item(dlg.family.findText("RT-DETR")).isEnabled()
+    dlg.fmt.setCurrentIndex(dlg.fmt.findData("ultra_sem"))
+    assert dlg.family.currentText() == "YOLO26"
+    assert not dlg.family.model().item(dlg.family.findText("YOLO11")).isEnabled()
+
+
+def test_export_copies_checkpoint_and_removes_previous_copy_on_new_training_script():
+    import numpy as np
+    from mlide import imgio
+    from mlide.model import Project
+
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        source = root / "original.pt"
+        source.write_bytes(b"checkpoint")
+        image = root / "image.png"
+        imgio.imwrite(image, np.zeros((12, 12, 3), dtype=np.uint8))
+        project = Project()
+        project.add_class("box")
+        project.add_images([image])
+        target = root / "export"
+        options = F.ExportOptions(out_dir=str(target), include_unlabeled=True, model_init="checkpoint", model_path=str(source))
+        F.export_dataset(project, options)
+        copied = target / "model_init" / source.name
+        assert copied.read_bytes() == b"checkpoint"
+        options.model_path = str(copied)
+        F.export_dataset(project, options)
+        assert copied.read_bytes() == b"checkpoint"
+        F.export_dataset(project, F.ExportOptions(out_dir=str(target), include_unlabeled=True))
+        assert not copied.exists() and source.is_file()
+        assert 'YOLO("yolo11n.pt")' in (target / "train.py").read_text(encoding="utf-8")
+        copied.parent.mkdir()
+        foreign = copied.parent / "notes.txt"
+        foreign.write_text("not an ML IDE export", encoding="utf-8")
+        options.model_path = str(source)
+        try:
+            F.export_dataset(project, options)
+        except ValueError as exc:
+            assert "model_init" in str(exc)
+        else:
+            raise AssertionError("Export accepted an unrelated model_init directory")
+        assert foreign.read_text(encoding="utf-8") == "not an ML IDE export"
+
+
+def test_semantic_export_writes_index_masks_and_dataset_yaml():
+    import cv2
+    import numpy as np
+    import yaml
+    from mlide import imgio
+    from mlide.model import Annotation, Project
+
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        paths = [root / "regions.jpg", root / "boxes.png"]
+        for path in paths:
+            imgio.imwrite(path, np.zeros((10, 12, 3), dtype=np.uint8))
+        project = Project()
+        project.add_class("leaf")
+        project.add_class("flower")
+        project.add_images(paths)
+        images = {image.name: image for image in project.images}
+        images["regions.jpg"].anns = [
+            Annotation(0, "poly", [[1, 1], [8, 1], [8, 8], [1, 8]]),
+            Annotation(1, "poly", [[4, 4], [9, 4], [9, 8], [4, 8]]),
+            Annotation(0, "poly", [[0, 0], [11, 0], [11, 9], [0, 9]], suggested=True),
+        ]
+        images["boxes.png"].anns = [Annotation(0, "box", [[1, 1], [8, 8]])]
+        out = root / "semantic"
+        F.export_dataset(project, F.ExportOptions(fmt="ultra_sem", out_dir=str(out), model_init="scratch"))
+        cfg = yaml.safe_load((out / "data.yaml").read_text(encoding="utf-8"))
+        assert cfg["masks_dir"] == "masks" and cfg["names"] == {0: "leaf", 1: "flower", 2: "background"}
+        assert cfg["nc"] == 3 and cfg["val"] == cfg["train"] == "images/train"
+        exported, = (out / "images/train").iterdir()
+        assert exported.stem == "regions"
+        mask_path, = (out / "masks/train").iterdir()
+        mask = cv2.imdecode(np.fromfile(mask_path, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        assert mask_path.stem == exported.stem and mask.shape == (10, 12)
+        assert (mask[0, 0], mask[2, 2], mask[5, 5]) == (2, 0, 1)
+        assert 'YOLO("yolo26n-sem.yaml")' in (out / "train.py").read_text(encoding="utf-8")
+
+
+def test_semantic_export_preserves_mask_stems_across_extensions_and_augmentations():
+    import cv2
+    import numpy as np
+    from mlide import imgio
+    from mlide.augment import AugParams
+    from mlide.model import Annotation, Project
+
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        paths = [root / name for name in ("same.jpg", "same.png", "same_aug0.png")]
+        for path in paths:
+            imgio.imwrite(path, np.zeros((12, 12, 3), dtype=np.uint8))
+        project = Project()
+        project.add_class("leaf")
+        project.add_images(paths)
+        for index, image in enumerate(project.images):
+            image.anns = [Annotation(0, "poly", [[index, 1], [9, 1], [9, 9], [index, 9]])]
+        out = root / "export"
+        F.export_dataset(project, F.ExportOptions(
+            fmt="ultra_sem", out_dir=str(out), train=1, val=0, bake_aug=True, write_train_script=False,
+            aug=AugParams(copies=1, fliplr=0, translate=0, scale=0)))
+        images = list((out / "images/train").iterdir())
+        masks = list((out / "masks/train").glob("*.png"))
+        assert len(images) == len(masks) == len({path.stem.casefold() for path in images}) == 6
+        assert {path.stem for path in images} == {path.stem for path in masks}
+        foreground_counts = []
+        for path in masks:
+            mask = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+            foreground_counts.append(int(np.count_nonzero(mask == 0)))
+        assert sorted(foreground_counts) == [72, 72, 81, 81, 90, 90]
+
+
 def _run(S, **a):
     r = RunInfo("x/" + a.pop("name", "r"), Path("."), S, {}, 0)
     return r
@@ -89,8 +261,10 @@ def test_export_failed_card():
 def test_torch_state_and_gpu_flag():
     assert H.torch_cuda_state("") == "unknown"
     assert H.torch_cuda_state(r"Z:\no\such\python.exe") == "unknown"
-    dlg = H.GpuHelpDialog(python="py-test")
+    with patch.object(H, "cached_gpu", return_value={"found": False}):
+        dlg = H.GpuHelpDialog(python="py-test")
     assert dlg.py.text() == "py-test"
+    dlg.close()
 
 
 def test_find_csv_empty_folder():

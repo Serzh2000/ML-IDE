@@ -20,8 +20,9 @@ from . import textio
 from .model import Annotation, ImageEntry, Project
 
 FORMATS = {
-    "ultra_det": "YOLO Детекция - Ultralytics (v5 / v8 / v9 / v10 / v11 / v12 / 26)",
+    "ultra_det": "Детекция - Ultralytics (YOLO / RT-DETR)",
     "ultra_seg": "YOLO Сегментация - Ultralytics (модели -seg)",
+    "ultra_sem": "Семантическая сегментация - Ultralytics (YOLO26-sem)",
     "ultra_obb": "YOLO Повёрнутые рамки - Ultralytics (модели -obb)",
     "ultra_pose": "YOLO Ключевые точки (Pose) - Ultralytics (модели -pose)",
     "ultra_cls": "YOLO Классификация изображений - Ultralytics (модели -cls)",
@@ -31,27 +32,33 @@ FORMATS = {
     "voc": "Pascal VOC XML",
 }
 
-TASK_OF = {"ultra_det": "detect", "ultra_seg": "segment", "ultra_obb": "obb", "ultra_pose": "pose", "ultra_cls": "classify"}
+TASK_OF = {"ultra_det": "detect", "ultra_seg": "segment", "ultra_obb": "obb", "ultra_pose": "pose",
+           "ultra_cls": "classify", "ultra_sem": "semantic"}
 _ULTRA_BOXED = ("ultra_det", "ultra_seg", "ultra_obb", "ultra_pose")     # images/<split>, labels/<split>, data.yaml
 
 MODEL_FAMILIES = {
-    # детекция, сегментация, повёрнутые рамки, ключевые точки, классификация
-    "YOLO26": ("yolo26{s}", "yolo26{s}-seg", "yolo26{s}-obb", "yolo26{s}-pose", "yolo26{s}-cls"),
-    "YOLO12": ("yolo12{s}", None, None, None, None),            # официальных весов под другие задачи нет
-    "YOLO11": ("yolo11{s}", "yolo11{s}-seg", "yolo11{s}-obb", "yolo11{s}-pose", "yolo11{s}-cls"),
-    "YOLOv10": ("yolov10{s}", None, None, None, None),
-    "YOLOv9": ("yolov9{s}", None, None, None, None),            # веса есть не для всех размеров (t/s/m/c/e)
-    "YOLOv8": ("yolov8{s}", "yolov8{s}-seg", "yolov8{s}-obb", "yolov8{s}-pose", "yolov8{s}-cls"),
-    "YOLOv5 (u)": ("yolov5{s}u", None, None, None, None),
+    # детекция, сегментация, повёрнутые рамки, ключевые точки, классификация, семантическая сегментация
+    "YOLO26": ("yolo26{s}", "yolo26{s}-seg", "yolo26{s}-obb", "yolo26{s}-pose", "yolo26{s}-cls", "yolo26{s}-sem"),
+    "YOLO12": ("yolo12{s}", None, None, None, None, None),      # официальных весов под другие задачи нет
+    "YOLO11": ("yolo11{s}", "yolo11{s}-seg", "yolo11{s}-obb", "yolo11{s}-pose", "yolo11{s}-cls", None),
+    "YOLOv10": ("yolov10{s}", None, None, None, None, None),
+    "YOLOv9": ("yolov9{s}", None, None, None, None, None),      # веса есть не для всех размеров (t/s/m/c/e)
+    "YOLOv8": ("yolov8{s}", "yolov8{s}-seg", "yolov8{s}-obb", "yolov8{s}-pose", "yolov8{s}-cls", None),
+    "YOLOv5 (u)": ("yolov5{s}u", None, None, None, None, None),
+    "RT-DETR": ("rtdetr-{s}", None, None, None, None, None),
 }
 
 # допустимые размеры моделей по семействам (по умолчанию n,s,m,l,x)
 FAMILY_SIZES = {
     "YOLOv9": ("t", "s", "m", "c", "e"),
     "YOLOv10": ("n", "s", "m", "b", "l", "x"),
+    "RT-DETR": ("l", "x"),
 }
 DEFAULT_SIZES = ("n", "s", "m", "l", "x")
 _SIZE_MAP = {"n": "t", "l": "c", "x": "e", "b": "m", "t": "n", "c": "l", "e": "x"}
+_MODEL_INIT_DIR = "model_init"
+_MODEL_INIT_MARKER = ".mlide-owned"
+_MODEL_INIT_RECEIPT = b"ML IDE train.py model initialization\n"
 
 
 def valid_sizes(family: str) -> tuple:
@@ -93,6 +100,8 @@ class ExportOptions:
     group_split: bool = False      # похожие кадры (дубли, кадры одного видео) - только в одну часть выборки
     group_hash: bool = True        # искать визуально похожие картинки
     group_names: bool = True       # группировать по шаблону имени файла (clip_0001, clip_0002…)
+    model_init: str = "pretrained"
+    model_path: str = ""
 
 
 class Cancelled(Exception):
@@ -128,6 +137,8 @@ def _owned_dirs(out: Path, fmt):
     a previous export (another split / seed / filter) cannot leak into the new dataset."""
     if fmt in _ULTRA_BOXED:
         return [out / "images", out / "labels"]
+    if fmt == "ultra_sem":
+        return [out / "images", out / "masks"]
     if fmt == "ultra_cls":
         return [out / "train", out / "val", out / "test"]
     if fmt == "yolov7":
@@ -394,12 +405,30 @@ def _long_paths_enabled() -> bool:
         return False
 
 
+def _owns_model_init(directory: Path) -> bool:
+    marker = directory / _MODEL_INIT_MARKER
+    try:
+        return (not directory.is_symlink() and directory.resolve() == directory.parent.resolve() / directory.name
+                and marker.is_file() and not marker.is_symlink() and marker.stat().st_size == len(_MODEL_INIT_RECEIPT)
+                and marker.read_bytes() == _MODEL_INIT_RECEIPT)
+    except OSError:
+        return False
+
+
+def _check_model_init_directory(directory: Path):
+    if (directory.exists() or directory.is_symlink()) and not _owns_model_init(directory):
+        raise ValueError("В папке экспорта уже есть каталог model_init. Выберите другую папку экспорта.")
+
+
 def export_dataset(project: Project, o: ExportOptions, progress=lambda i, n, m: True):
     """Экспорт «всё или ничего»: набор собирается во временной папке рядом, и только после полного успеха заменяет прежний экспорт.
     Отмена, ошибка или нехватка места оставляют предыдущий экспорт нетронутым. Returns a short report string."""
     import dataclasses
+    training_source = validate_training_source(o) if o.write_train_script and o.fmt in TASK_OF else None
     real = Path(o.out_dir)
     real.mkdir(parents=True, exist_ok=True)
+    if training_source is not None:
+        _check_model_init_directory(real / _MODEL_INIT_DIR)
     _check_previous(project, real, o.fmt)
     fixed, bad = project.refresh_sizes()
     if bad:
@@ -417,7 +446,12 @@ def export_dataset(project: Project, o: ExportOptions, progress=lambda i, n, m: 
     try:
         report = _export_core(project, o2, progress)
         o._warn = getattr(o2, "_warn", "") or (f"Размер {fixed} файлов изменился после разметки: разметка пересчитана." if fixed else "")
+        previous_model = real / _MODEL_INIT_DIR
+        if (tmp / _MODEL_INIT_DIR).is_dir():
+            _check_model_init_directory(previous_model)
         _remove_previous(real, o.fmt)
+        if (tmp / "train.py").is_file() and _owns_model_init(previous_model):
+            shutil.rmtree(previous_model, onerror=_rm_readonly)
         for item in sorted(tmp.iterdir()):
             dest = real / item.name
             if dest.is_dir() and not dest.is_symlink():
@@ -438,6 +472,9 @@ def _export_core(project: Project, o: ExportOptions, progress=lambda i, n, m: Tr
     cdirs = _class_dirs(names)
     if not names:
         raise ValueError("В проекте нет классов.")
+    if o.fmt == "ultra_sem":
+        from .semantic import rasterize_regions, semantic_names
+        mask_names = semantic_names(names)
 
     if o.fmt == "ultra_pose" and not project.keypoints:
         raise ValueError("Не заданы ключевые точки: Правка → Настроить ключевые точки…")
@@ -450,6 +487,10 @@ def _export_core(project: Project, o: ExportOptions, progress=lambda i, n, m: Tr
                 continue
         elif o.fmt == "ultra_pose":
             if not any(a.kind == "pose" and a.kps for a in _items(e, o.skip_suggested)) and not o.include_unlabeled:
+                continue
+        elif o.fmt == "ultra_sem":
+            if not any(a.kind == "poly" and len(a.pts) >= 3 and 0 <= a.cls < len(names) and _finite_ann(a)
+                       for a in _items(e, o.skip_suggested)) and not o.include_unlabeled:
                 continue
         elif not _items(e, o.skip_suggested) and not o.include_unlabeled:
             continue
@@ -479,6 +520,8 @@ def _export_core(project: Project, o: ExportOptions, progress=lambda i, n, m: Tr
     def dirs(split):
         if o.fmt in _ULTRA_BOXED:
             return out / "images" / split, out / "labels" / split
+        if o.fmt == "ultra_sem":
+            return out / "images" / split, out / "masks" / split
         if o.fmt == "ultra_cls":
             return out / split, None
         if o.fmt == "yolov7":
@@ -518,6 +561,9 @@ def _export_core(project: Project, o: ExportOptions, progress=lambda i, n, m: Tr
         stats["labels"] += len(anns)
         if o.fmt == "ultra_cls":
             stats["labels"] = stats["labels"] - len(anns) + 1
+        elif o.fmt == "ultra_sem":
+            mask = rasterize_regions(anns, w, h, names)
+            imgio.imwrite(ldir / f"{stem}.png", mask)
         elif o.fmt in ("ultra_det", "ultra_seg", "ultra_obb", "ultra_pose", "yolov7", "darknet"):
             (ldir / f"{stem}.txt").write_text(yolo_lines(o.fmt, anns, w, h, len(project.keypoints)), encoding="utf-8", newline="\n")
             if o.fmt == "darknet":
@@ -572,6 +618,8 @@ def _export_core(project: Project, o: ExportOptions, progress=lambda i, n, m: Tr
                     for a in _items(e, o.skip_suggested) if 0 <= a.cls < len(names) and _finite_ann(a)]
             if o.fmt == "ultra_cls":
                 anns = []
+            elif o.fmt == "ultra_sem":
+                anns = [annotation for annotation in anns if annotation[1] == "poly"]
             names_used = used.setdefault(str(dirs(split)[0] / (cdirs[e.tag] if o.fmt == "ultra_cls" else "")), set())
             if o.fmt == "darknet" and _ascii_name(e.name) != e.name:
                 name = _unique(_ascii_name(e.name), names_used)
@@ -600,7 +648,7 @@ def _export_core(project: Project, o: ExportOptions, progress=lambda i, n, m: Tr
                 (out / s / d_).mkdir(parents=True, exist_ok=True)
         order = sorted(range(len(names)), key=lambda i: cdirs[i])      # Ultralytics нумерует классы по алфавиту папок
         (out / "classes.txt").write_text("\n".join(names[i] for i in order) + "\n", encoding="utf-8", newline="\n")
-    elif o.fmt in ("ultra_det", "ultra_seg", "ultra_obb", "ultra_pose", "yolov7"):
+    elif o.fmt in (*_ULTRA_BOXED, "ultra_sem", "yolov7"):
         # no absolute "path": it is resolved relative to data.yaml, so the folder can be moved / uploaded
         cfg = {}
         for s in splits:
@@ -609,8 +657,11 @@ def _export_core(project: Project, o: ExportOptions, progress=lambda i, n, m: Tr
             cfg["val"] = cfg["train"]                  # Ultralytics требует ключ val; без проверочной части проверяем на train
             if not getattr(o, "_warn", ""):
                 o._warn = "Проверочной части нет: в data.yaml val указывает на train (метрики будут завышены)."
-        cfg["nc"] = len(names)
-        cfg["names"] = {i: n for i, n in enumerate(names)}
+        descriptor_names = mask_names if o.fmt == "ultra_sem" else names
+        cfg["nc"] = len(descriptor_names)
+        cfg["names"] = {i: n for i, n in enumerate(descriptor_names)}
+        if o.fmt == "ultra_sem":
+            cfg["masks_dir"] = "masks"
         if o.fmt == "ultra_pose":
             cfg["kpt_shape"] = [len(project.keypoints), 3]
             fi = _flip_idx(project)
@@ -643,22 +694,71 @@ def _export_core(project: Project, o: ExportOptions, progress=lambda i, n, m: Tr
 
 
 # ----------------------------------------------------------------------------- training script
+def validate_training_source(o: ExportOptions) -> Path | None:
+    if o.family == "RT-DETR" and TASK_OF.get(o.fmt) != "detect":
+        raise ValueError("RT-DETR доступен только для детекции.")
+    if o.model_init == "pretrained":
+        return None
+    if o.model_init not in ("checkpoint", "scratch"):
+        raise ValueError("Выберите способ инициализации модели.")
+    filename = str(o.model_path or "").strip()
+    if not filename and o.model_init == "scratch":
+        return None
+    source = Path(filename).expanduser().absolute()
+    if o.model_init == "checkpoint" and (source.suffix.lower() != ".pt" or not source.is_file()):
+        raise ValueError("Укажите существующий файл весов .pt.")
+    if o.model_init == "scratch" and (source.suffix.lower() not in (".yaml", ".yml") or not source.is_file()):
+        raise ValueError("Укажите существующую архитектуру .yaml или .yml.")
+    return source
+
+
 def write_train_script(out: Path, o: ExportOptions):
+    source = validate_training_source(o)
     task = TASK_OF[o.fmt]
-    idx = {"detect": 0, "segment": 1, "obb": 2, "pose": 3, "classify": 4}[task]
-    tmpl = MODEL_FAMILIES.get(o.family, MODEL_FAMILIES["YOLO11"])[idx]
-    if tmpl is None:
-        tmpl = MODEL_FAMILIES["YOLO11"][idx]         # веса YOLO11 той же задачи, а не детекции
-        note = f"# NOTE: {o.family} has no official '{task}' weights - using YOLO11 '{task}' weights instead.\n"
+    idx = {"detect": 0, "segment": 1, "obb": 2, "pose": 3, "classify": 4, "semantic": 5}[task]
+    family = "YOLO26" if task == "semantic" else o.family
+    factory = "RTDETR" if family == "RT-DETR" else "YOLO"
+    scratch = o.model_init == "scratch"
+    note = ""
+    if source is not None:
+        folder = out / _MODEL_INIT_DIR
+        _check_model_init_directory(folder)
+        folder.mkdir(exist_ok=True)
+        # Ultralytics may use the stem to select architecture scale and expects lowercase extensions.
+        target = folder / source.with_suffix(source.suffix.lower()).name
+        if target.is_symlink():
+            raise ValueError("Папка model_init содержит ссылку на файл. Выберите другую папку экспорта.")
+        if not target.is_file() or not source.samefile(target):
+            shutil.copyfile(source, target)
+        (folder / _MODEL_INIT_MARKER).write_bytes(_MODEL_INIT_RECEIPT)
+        model_arg = f"str(HERE / {_MODEL_INIT_DIR!r} / {target.name!r})"
+        source_note = "local architecture" if scratch else "local weights for a new training run"
     else:
-        note = ""
-    if tmpl is MODEL_FAMILIES["YOLO11"][idx] and o.family != "YOLO11":
-        size = map_size("YOLO11", o.size)            # fallback to YOLO11 weights: its sizes apply
-    else:
-        size = map_size(o.family, o.size)
-    if size != o.size:
-        note += f"# NOTE: model size '{o.size}' does not exist for this family - using '{size}' instead.\n"
-    weights = tmpl.format(s=size) + ".pt"
+        size = map_size(family, o.size)
+        tmpl = MODEL_FAMILIES.get(family, MODEL_FAMILIES["YOLO11"])[idx]
+        if scratch and family == "YOLO12":
+            tmpl = ("yolo12{s}", "yolo12{s}-seg", "yolo12{s}-obb", "yolo12{s}-pose", "yolo12{s}-cls")[idx]
+        elif scratch and family == "YOLOv9" and task == "segment" and size in ("c", "e"):
+            tmpl = "yolov9{s}-seg"
+        if tmpl is None:
+            asset = "architectures" if scratch else "weights"
+            note += f"# NOTE: {family} has no built-in '{task}' {asset} for this choice; using YOLO11 {asset}.\n"
+            family = "YOLO11"
+            tmpl = MODEL_FAMILIES[family][idx]
+            size = map_size(family, o.size)
+        if size != o.size:
+            note += f"# NOTE: model size '{o.size}' does not exist for this family - using '{size}' instead.\n"
+        stem = tmpl.format(s=size)
+        if scratch and family == "YOLOv5 (u)":
+            stem = stem.removesuffix("u")
+        model_arg = json.dumps(stem + (".yaml" if scratch else ".pt"))
+        source_note = "built-in architecture" if scratch else "pretrained weights are downloaded automatically"
+
+    check_family = ""
+    if source is not None and task == "detect":
+        check_family = f'''    if (model.model.model[-1].__class__.__name__ == "RTDETRDecoder") != {factory == "RTDETR"}:
+        raise ValueError("The chosen model architecture does not match the YOLO / RT-DETR family.")
+'''
     data_arg = 'str(HERE)' if task == "classify" else 'str(HERE / "data.yaml")'
     imgsz = 224 if (task == "classify" and o.imgsz == 640) else o.imgsz
     hyp = o.aug.ultralytics_hyp()
@@ -667,8 +767,10 @@ def write_train_script(out: Path, o: ExportOptions):
     aug_note = "augmentation preset (online, applied on the fly by the trainer)" if o.online_aug \
         else "online augmentation switched off in ML IDE"
     hyp_lines = "\n".join(f"        {k}={v!r}," for k, v in hyp.items())
-    extra = [f"        patience={o.patience},"]
-    if o.freeze:
+    extra = [f"        patience={o.patience},", "        resume=False,"]
+    if scratch:
+        extra.append("        pretrained=False,")
+    elif o.freeze:
         extra.append(f"        freeze={o.freeze},")
     if o.lr0 > 0:
         extra.append('        optimizer="AdamW",')
@@ -676,14 +778,16 @@ def write_train_script(out: Path, o: ExportOptions):
     extra_lines = "\n".join(extra)
     code = f'''"""Auto-generated by ML IDE.  Run:  pip install ultralytics  &&  python train.py"""
 from pathlib import Path
-from ultralytics import YOLO
+from ultralytics import {factory}
 
 {note}HERE = Path(__file__).resolve().parent
 
 
 def main():
-    model = YOLO("{weights}")   # pretrained weights are downloaded automatically
-    model.train(
+    model = {factory}({model_arg})   # {source_note}
+    if model.task != {task!r}:
+        raise ValueError(f"Model task {{model.task!r}} does not match the expected {task} task.")
+{check_family}    model.train(
         data={data_arg},
         epochs={o.epochs},
         imgsz={imgsz},

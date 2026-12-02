@@ -33,6 +33,13 @@ class RunInfo:
         i = self.best_i if i is None else i
         return v[i] if 0 <= i < len(v) and v[i] is not None else None
 
+    def quality_key(self):
+        if self.val("miou") is not None:
+            return "miou"
+        if self.val("acc") is not None:
+            return "acc"
+        return "map50"
+
 
 def scan_runs(folder: Path) -> list[RunInfo]:
     runs = []
@@ -91,8 +98,9 @@ class CompareDialog(QDialog):
         row.addWidget(b)
         row.addWidget(add)
         lay.addLayout(row)
-        self.table = QTableWidget(0, 9)
-        self.table.setHorizontalHeaderLabels(["Запуск", "Модель", "imgsz", "Эпох", "mAP50", "mAP50-95", "Precision", "Recall", "Файл, МБ"])
+        self.table = QTableWidget(0, 11)
+        self.table.setHorizontalHeaderLabels(["Запуск", "Модель", "imgsz", "Эпох", "mAP50", "mAP50-95", "Precision", "Recall",
+                                              "top-1", "mIoU", "Файл, МБ"])
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.ExtendedSelection)
@@ -137,7 +145,8 @@ class CompareDialog(QDialog):
             i = self.table.rowCount()
             self.table.insertRow(i)
             vals = [r.name, str(r.args.get("model", "?")), str(r.args.get("imgsz", "?")), str(len(r.S["epoch"])),
-                    f(r.val("map50")), f(r.val("map")), f(r.val("p")), f(r.val("r")), f"{r.size_mb:.1f}" if r.size_mb else "-"]
+                    f(r.val("map50")), f(r.val("map")), f(r.val("p")), f(r.val("r")), f(r.val("acc")), f(r.val("miou")),
+                    f"{r.size_mb:.1f}" if r.size_mb else "-"]
             for c, t in enumerate(vals):
                 self.table.setItem(i, c, QTableWidgetItem(t))
         if not self.runs:
@@ -148,12 +157,16 @@ class CompareDialog(QDialog):
     def _selection(self):
         rows = sorted({i.row() for i in self.table.selectedItems()})
         sel = [self.runs[r] for r in rows if r < len(self.runs)]
+        keys = {r.quality_key() for r in sel}
+        key = next(iter(keys)) if len(keys) == 1 else None
+        plotted = sel if key else []
         series = [(f"r{k}", Path(r.name).name if r.name.endswith("train") else r.name.split("/", 1)[-1], style.chart_color(COLORS[k % len(COLORS)]))
-                  for k, r in enumerate(sel)]
-        cls_mode = bool(sel) and all(not any(v is not None for v in r.S.get("map50", [])) for r in sel)
-        new = LineChart("Точность top-1 по эпохам - чем выше, тем лучше" if cls_mode else "mAP50 по эпохам - чем выше, тем лучше", "", series)
-        longest = max((r.S["epoch"] for r in sel), key=len, default=[])
-        new.set_data(longest, {f"r{k}": r.S["acc" if cls_mode else "map50"] for k, r in enumerate(sel)})
+                  for k, r in enumerate(plotted)]
+        title = {"acc": "Точность top-1 по эпохам - чем выше, тем лучше", "miou": "mIoU по эпохам",
+                 "map50": "mAP50 по эпохам - чем выше, тем лучше"}.get(key, "Графики качества")
+        new = LineChart(title, "", series)
+        longest = max((r.S["epoch"] for r in plotted), key=len, default=[])
+        new.set_data(longest, {f"r{k}": r.S[key] for k, r in enumerate(plotted)})
         self.chart_box.replaceWidget(self.chart, new)
         self.chart.deleteLater()
         self.chart = new
@@ -166,24 +179,28 @@ class CompareDialog(QDialog):
     def _verdict(self, sel):
         if not sel:
             return [("info", "Выберите запуски", "Кликните по строкам таблицы.")]
+        plotted_metrics = {r.quality_key() for r in sel}
+        if len(plotted_metrics) != 1:
+            return [("info", "Разные метрики", "Для сравнения выберите запуски с одинаковой метрикой.")]
+        metric = next(iter(plotted_metrics))
+        label = {"acc": "Точность top-1", "miou": "mIoU"}.get(metric)
         if len(sel) == 1:
             r = sel[0]
             def f3(v):
                 return "-" if v is None else f"{v:.3f}"
             ep = r.val("epoch")
             ep_txt = f"Лучшая эпоха {int(ep)}" if ep is not None else "Лучшая эпоха"
-            if r.val("map50") is None and r.val("map") is None:          # классификация: нет mAP, есть точность
-                return [("info", "Один запуск", f"{ep_txt}: точность top-1 = {f3(r.val('acc'))}.")]
+            if label:
+                return [("info", "Один запуск", f"{ep_txt}: {label} = {f3(r.val(metric))}.")]
             return [("info", "Один запуск", f"{ep_txt}: mAP50 = {f3(r.val('map50'))}, mAP50-95 = {f3(r.val('map'))}.")]
-        cls_mode = all(r.val("map") is None and r.val("map50") is None for r in sel) and any(r.val("acc") is not None for r in sel)
-        key = "acc" if cls_mode else "map"
+        key = metric if label else "map"
         by = sorted(sel, key=lambda r: -(r.val(key) or 0))
         best, second = by[0], by[1]
         d50 = (best.val("map50") or 0) - (second.val("map50") or 0)
         d95 = (best.val(key) or 0) - (second.val(key) or 0)
-        if cls_mode:
+        if label:
             out = [("ok", f"Лучший: {best.name}",
-                    f"Точность top-1 = {self._f3(best.val('acc'))}. Отрыв от следующего: {d95:+.3f}.")]
+                    f"{label} = {self._f3(best.val(key))}. Отрыв от следующего: {d95:+.3f}.")]
         else:
             out = [("ok", f"Лучший: {best.name}",
                     f"mAP50-95 = {self._f3(best.val('map'))}, mAP50 = {self._f3(best.val('map50'))}. Отрыв от следующего: "

@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QListWidgetItem, QCheckBox, QC
 
 from .. import autolabel, imgio
 from ..augment import BUILTIN_PRESETS, FIELD_UI, AugParams, augment_sample, get_all_presets
-from ..formats import FORMATS, MODEL_FAMILIES, TASK_OF, Cancelled, ExportOptions, export_dataset
+from ..formats import FORMATS, MODEL_FAMILIES, TASK_OF, Cancelled, ExportOptions, export_dataset, validate_training_source
 from ..model import Annotation, Project
 from .. import knowledge
 from . import icons, style
@@ -378,6 +378,20 @@ class ExportDialog(QDialog):
         self.size = QComboBox()
         self._fill_sizes(s.get("size", "n"))
         self.family.currentIndexChanged.connect(lambda *_: self._fill_sizes(self.size.currentText()))
+        self.model_init = QComboBox()
+        self.model_init.addItem("Стандартные предобученные веса", "pretrained")
+        self.model_init.addItem("Дообучить свои веса .pt", "checkpoint")
+        self.model_init.addItem("Обучить с нуля", "scratch")
+        self.model_init.setCurrentIndex(max(0, self.model_init.findData(s.get("model_init", "pretrained"))))
+        self._source_mode = self.model_init.currentData()
+        self._source_paths = {self._source_mode: s.get("model_path", "")}
+        self.model_path = QLineEdit(self._source_paths[self._source_mode])
+        self.model_path_button = QPushButton("Обзор…")
+        self.model_path_button.clicked.connect(self._browse_model_source)
+        self._source_form = f
+        self._model_path_row = QHBoxLayout()
+        self._model_path_row.addWidget(self.model_path, 1)
+        self._model_path_row.addWidget(self.model_path_button)
         self.epochs = QSpinBox()
         self.epochs.setRange(1, 5000)
         self.epochs.setValue(int(s.get("epochs", 100)))
@@ -391,6 +405,8 @@ class ExportDialog(QDialog):
         f.addRow(self.script)
         f.addRow("Семейство модели", self.family)
         f.addRow("Размер модели", self.size)
+        f.addRow("Начальные веса", self.model_init)
+        f.addRow("Файл инициализации", self._model_path_row)
         f.addRow("Эпохи", self.epochs)
         f.addRow("Размер изображения", self.imgsz)
         f.addRow("Batch (-1 = авто)", self.batch)
@@ -425,6 +441,9 @@ class ExportDialog(QDialog):
         self.btns.rejected.connect(self.reject)
         outer.addWidget(self.btns)
         self.fmt.currentIndexChanged.connect(self._fmt_changed)
+        self.script.toggled.connect(self._training_controls)
+        self.model_init.currentIndexChanged.connect(self._model_init_changed)
+        self.model_path.textChanged.connect(self._training_controls)
         self._fmt_changed()
         self.worker = None
         add_tips(self, {
@@ -441,8 +460,10 @@ class ExportDialog(QDialog):
             self.bake: "Заранее создать N аугментированных копий каждой обучающей картинки и добавить их в датасет. Нужно для форматов без онлайн-аугментации (COCO, Darknet). Для Ultralytics обычно не нужно: она аугментирует на лету.",
             self.online: "Записать параметры пресета в train.py: Ultralytics применит искажения на лету в каждой эпохе. Не включайте вместе с офлайн-копиями без нужды - искажения удвоятся.",
             self.script: "Создать готовый train.py, который запускает обучение одной командой.",
-            self.family: "Семейство YOLO: новее - обычно точнее и быстрее. YOLO11 - хороший выбор по умолчанию. Формат меток у всех одинаковый.",
+            self.family: "Выберите YOLO или RT-DETR. RT-DETR доступен только для детекции, YOLO26 — для семантической сегментации.",
             self.size: "Размер модели: n (nano) - самая быстрая, x - самая точная, но тяжёлая и требует много данных. На малых данных берите n или s.",
+            self.model_init: "Используйте предобученные веса, начните новый запуск со своих весов .pt или обучите архитектуру с нуля.",
+            self.model_path: "Файл будет скопирован вместе с датасетом. Для обучения с нуля можно оставить поле пустым и использовать встроенную архитектуру.",
             self.epochs: "Сколько раз модель пройдёт по всем обучающим картинкам. Типично 50-300. Смотрите на график: когда качество перестало расти, дальше учить не нужно.",
             self.imgsz: "Размер картинки при обучении (по длинной стороне). 640 - стандарт; для мелких объектов 960-1280 (медленнее, больше памяти).",
             self.batch: "Сколько картинок обрабатывается за раз. Больше - стабильнее, но нужна видеопамять. При ошибке out of memory уменьшите. -1 - подобрать автоматически.",
@@ -480,14 +501,49 @@ class ExportDialog(QDialog):
         self.size.blockSignals(False)
 
     def _fmt_changed(self):
-        ultra = self.fmt.currentData() in TASK_OF
-        if self.fmt.currentData() == "ultra_cls" and self.imgsz.value() == 640:
+        fmt = self.fmt.currentData()
+        if fmt == "ultra_cls" and self.imgsz.value() == 640:
             self.imgsz.setValue(224)
-        elif self.fmt.currentData() != "ultra_cls" and self.imgsz.value() == 224:
+        elif fmt != "ultra_cls" and self.imgsz.value() == 224:
             self.imgsz.setValue(640)
-        for w in (self.script, self.family, self.size, self.epochs, self.imgsz, self.batch, self.online,
-                  self.freeze, self.lr0, self.patience):
-            w.setEnabled(ultra)
+        model = self.family.model()
+        for i in range(self.family.count()):
+            family = self.family.itemText(i)
+            allowed = family == "YOLO26" if fmt == "ultra_sem" else fmt == "ultra_det" or family != "RT-DETR"
+            model.item(i).setEnabled(allowed)
+        if not model.item(self.family.currentIndex()).isEnabled():
+            self.family.setCurrentText("YOLO26" if fmt == "ultra_sem" else "YOLO11")
+        self._training_controls()
+
+    def _model_init_changed(self):
+        self._source_paths[self._source_mode] = self.model_path.text()
+        self._source_mode = self.model_init.currentData()
+        self.model_path.setText(self._source_paths.get(self._source_mode, ""))
+        self._training_controls()
+
+    def _training_controls(self):
+        ultra = self.fmt.currentData() in TASK_OF
+        active = ultra and self.script.isChecked()
+        mode = self.model_init.currentData()
+        self.script.setEnabled(ultra)
+        for widget in (self.family, self.model_init, self.epochs, self.imgsz, self.batch, self.online, self.lr0, self.patience):
+            widget.setEnabled(active)
+        self.size.setEnabled(active and (mode == "pretrained" or (mode == "scratch" and not self.model_path.text().strip())))
+        self.freeze.setEnabled(active and mode != "scratch")
+        self._source_form.setRowVisible(self._model_path_row, ultra and mode != "pretrained")
+        self.model_path.setEnabled(active)
+        self.model_path_button.setEnabled(active)
+        self.model_path.setPlaceholderText("Свои веса .pt" if mode == "checkpoint"
+                                           else "Пусто — встроенная архитектура")
+
+    def _browse_model_source(self):
+        if self.model_init.currentData() == "checkpoint":
+            title, filters = "Выберите локальные веса", "Веса PyTorch (*.pt)"
+        else:
+            title, filters = "Выберите архитектуру модели", "Архитектура YAML (*.yaml *.yml)"
+        path, _ = QFileDialog.getOpenFileName(self, title, self.model_path.text(), filters)
+        if path:
+            self.model_path.setText(path)
 
     def _browse(self):
         d = QFileDialog.getExistingDirectory(self, "Папка экспорта", self.out.text() or str(Path.home()))
@@ -499,12 +555,6 @@ class ExportDialog(QDialog):
             QMessageBox.warning(self, "Экспорт", "Выберите папку экспорта.")
             return
         out = Path(self.out.text().strip())
-        if out.exists() and any(out.iterdir()):
-            r = QMessageBox.question(self, "Экспорт", f"Папка '{out}' не пуста. Прежний экспорт в ней (папки с "
-                                     "изображениями и метками) будет удалён и заменён новым; результаты обучения "
-                                     "в runs/ сохранятся. Продолжить?")
-            if r != QMessageBox.Yes:
-                return
         presets = get_all_presets(self.project.presets)
         o = ExportOptions(
             fmt=self.fmt.currentData(), out_dir=str(out),
@@ -515,13 +565,26 @@ class ExportDialog(QDialog):
             size=self.size.currentText(), epochs=self.epochs.value(), imgsz=self.imgsz.value(),
             batch=self.batch.value(), online_aug=self.online.isChecked(),
             freeze=self.freeze.value(), lr0=self.lr0.value(), patience=self.patience.value(),
-            group_split=self.group.isChecked())
+            group_split=self.group.isChecked(), model_init=self.model_init.currentData(), model_path=self.model_path.text().strip())
+        if o.write_train_script and o.fmt in TASK_OF:
+            try:
+                validate_training_source(o)
+            except ValueError as exc:
+                QMessageBox.warning(self, "Экспорт", str(exc))
+                return
+        if out.exists() and any(out.iterdir()):
+            r = QMessageBox.question(self, "Экспорт", f"Папка '{out}' не пуста. Прежний экспорт в ней (папки с "
+                                     "изображениями и метками) будет удалён и заменён новым; результаты обучения "
+                                     "в runs/ сохранятся. Продолжить?")
+            if r != QMessageBox.Yes:
+                return
         self.project.export = {
             "fmt": o.fmt, "out_dir": o.out_dir, "train_pct": o.train, "val_pct": o.val, "test_pct": o.test,
             "seed": o.seed, "include_unlabeled": o.include_unlabeled, "only_reviewed": o.only_reviewed,
             "preset": self.preset.currentData(), "bake_aug": o.bake_aug, "online_aug": o.online_aug,
             "script": o.write_train_script, "family": o.family, "size": o.size, "epochs": o.epochs,
-            "imgsz": o.imgsz, "batch": o.batch, "freeze": o.freeze, "lr0": o.lr0, "patience": o.patience, "group_split": o.group_split}
+            "imgsz": o.imgsz, "batch": o.batch, "freeze": o.freeze, "lr0": o.lr0, "patience": o.patience, "group_split": o.group_split,
+            "model_init": o.model_init, "model_path": o.model_path}
         self.project.dirty = True
         self.go.setEnabled(False)
         self.bar.setVisible(True)

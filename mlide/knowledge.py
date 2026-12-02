@@ -372,15 +372,16 @@ def _col(row, *keys):
 
 def parse_rows(rows):
     """rows: list[dict] из results.csv -> dict серий."""
-    S = {k: [] for k in ("epoch", "tbox", "tcls", "vbox", "vcls", "p", "r", "map50", "map", "acc", "b_map50", "b_map")}
+    S = {k: [] for k in ("epoch", "tbox", "tcls", "vbox", "vcls", "p", "r", "map50", "map", "acc",
+                         "miou", "pixel_acc", "b_map50", "b_map")}
     for r in rows:
         ep = _col(r, "epoch")
         if ep is None:
             continue
         S["epoch"].append(ep)
-        S["tbox"].append(_col(r, "train/box_loss", "train/loss"))          # train/loss - классификация
+        S["tbox"].append(_col(r, "train/box_loss", "train/ce_loss", "train/loss"))
         S["tcls"].append(_col(r, "train/cls_loss"))
-        S["vbox"].append(_col(r, "val/box_loss", "val/loss"))
+        S["vbox"].append(_col(r, "val/box_loss", "val/ce_loss", "val/loss"))
         S["vcls"].append(_col(r, "val/cls_loss"))
         # сегментация: главное - качество масок (M); ключевые точки - качество точек (P); рамки (B) остаются отдельным рядом
         S["p"].append(_col(r, "metrics/precision(M)", "metrics/precision(P)", "metrics/precision(B)"))
@@ -390,18 +391,20 @@ def parse_rows(rows):
         S["b_map50"].append(_col(r, "metrics/mAP50(B)"))
         S["b_map"].append(_col(r, "metrics/mAP50-95(B)"))
         S["acc"].append(_col(r, "metrics/accuracy_top1"))
+        S["miou"].append(_col(r, "metrics/mIoU"))
+        S["pixel_acc"].append(_col(r, "metrics/pixel_acc"))
     return S
 
 
 def fitness(S) -> list:
     """Показатель, по которому Ultralytics выбирает best.pt: 0.1*mAP50 + 0.9*mAP50-95 (для масок и точек плюс то же по рамкам);
-    для классификации - точность top-1."""
+    для классификации используется точность top-1, для семантической сегментации — mIoU."""
     out = []
     for i in range(len(S["epoch"])):
         a50, a = S["map50"][i], S["map"][i]
         if a50 is None and a is None:
-            acc = S.get("acc", [None] * len(S["epoch"]))[i] if S.get("acc") else None
-            out.append(float(acc) if acc is not None and not math.isnan(acc) else 0.0)
+            quality = next((S[k][i] for k in ("miou", "acc") if S.get(k) and S[k][i] is not None), None)
+            out.append(float(quality) if quality is not None and math.isfinite(quality) else 0.0)
             continue
         f = 0.1 * (a50 or 0) + 0.9 * (a or 0)
         b50 = S["b_map50"][i] if S.get("b_map50") else None
@@ -440,6 +443,11 @@ def explain_training(S, total_epochs, finished=False):
                 "проверочных (val) данных - по ним строятся метрики справа."))
 
     acc = _clean(S.get("acc", []))
+    miou = _clean(S.get("miou", []))
+    if miou:
+        out.append(("info", "Качество сейчас",
+                    f"mIoU = {miou[-1]:.3f}. Это среднее отношение пересечения к объединению масок по классам. "
+                    f"Лучшая за обучение: {max(miou):.3f}."))
     if acc and not _clean(S["map50"]):                       # классификация изображений
         v = acc[-1]
         band = "слабо" if v < 0.5 else "средне" if v < 0.8 else "хорошо" if v < 0.95 else "отлично"
@@ -514,7 +522,11 @@ def explain_training(S, total_epochs, finished=False):
             out.append(("ok", f"Precision {p[-1]:.2f} и Recall {r[-1]:.2f} сбалансированы",
                         "Модель не склонна ни пропускать объекты, ни выдумывать лишние."))
 
-    if finished:
+    if finished and miou:
+        out.append(("ok", "Обучение завершено",
+                    "Откройте «Результаты обучения» и проверьте цветную маску на новом изображении. "
+                    "Модель <code>best.pt</code> выбирается по максимальному mIoU."))
+    elif finished:
         out.append(("ok", "Обучение завершено",
                     "Результаты - в папке runs/…: weights/best.pt (лучшая модель), results.png (графики), "
                     "confusion_matrix.png (какие классы путаются). train.py уже сделал и best.onnx - загрузите его в "

@@ -38,8 +38,8 @@ def parse_class_map(text: str) -> dict[int, int]:
 
 
 def check_tracking_detector(model):
-    if (getattr(model, "task", None) == "classify" or getattr(model, "_cls_pre", False)
-            or getattr(getattr(model, "model", None), "task", None) == "classify"):
+    task = getattr(model, "task", None) or getattr(getattr(model, "model", None), "task", None)
+    if task in ("classify", "semantic") or getattr(model, "_cls_pre", False):
         raise ValueError("Для трекинга нужна модель, которая находит объекты на кадре.")
 
 

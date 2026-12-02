@@ -81,6 +81,23 @@ def draw_dets(img, dets, names, track_ids=None, trails=None):
     return out
 
 
+def draw_semantic(img, mask, names):
+    """Overlay semantic classes with stable colors and keep void pixels visible."""
+    from ..semantic import mask_model_names
+
+    names = mask_model_names(names)
+    palette = np.asarray([hex_to_bgr(color) for color in PALETTE], dtype=np.uint8)
+    active = (mask >= 0) & (mask != 255)
+    classes = names.items() if isinstance(names, dict) else enumerate(names)
+    for class_id, name in classes:
+        if name == "background":
+            active &= mask != class_id
+    colors = palette[mask % len(palette)]
+    blended = cv2.addWeighted(img, 0.55, colors, 0.45, 0)
+    np.copyto(blended, img, where=~active[..., None])
+    return blended
+
+
 _ALIVE = set()          # потоки живут, пока не завершатся, даже если окно уже закрыто (иначе падение при удалении QThread)
 _TRAIL_FRAMES = 32
 
@@ -233,7 +250,9 @@ class _Runner(QThread):
             except ValueError as e:
                 self.ended.emit(str(e))
                 return
-        if getattr(model, "names", None):                        # названия классов, записанные в самой модели, надёжнее файла рядом
+        if getattr(model, "task", None) == "semantic":
+            self.names = model.names
+        elif getattr(model, "names", None):                        # названия классов, записанные в самой модели, надёжнее файла рядом
             self.names = list(model.names.values()) if isinstance(model.names, dict) else list(model.names)
         if imgio.is_image(self.src):                      # одиночное фото: одна проверка и показ результата
             try:
@@ -242,12 +261,17 @@ class _Runner(QThread):
                 self.ended.emit("Не удалось открыть изображение.")
                 return
             t0 = time.perf_counter()
-            dets = model.predict(img, self.conf, self.iou)
+            semantic = getattr(model, "task", None) == "semantic"
+            predictions = model.predict_mask(img) if semantic else model.predict(img, self.conf, self.iou)
             ms = (time.perf_counter() - t0) * 1000
-            vis = draw_dets(img.copy(), dets, self.names)
+            if semantic:
+                vis = draw_semantic(img, predictions, self.names)
+            else:
+                vis = draw_dets(img.copy(), predictions, self.names)
+                self.dets.emit([(self.names[d.cls] if d.cls < len(self.names) else (d.name or str(d.cls)), d.conf)
+                                for d in predictions])
             rgb = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
             h, w = rgb.shape[:2]
-            self.dets.emit([(self.names[d.cls] if d.cls < len(self.names) else (d.name or str(d.cls)), d.conf) for d in dets])
             self.frame.emit(QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy(), ms, 0.0)
             self.ended.emit("")
             return
@@ -286,6 +310,7 @@ class _Runner(QThread):
         cam_fails = 0
         frame_index = 0
         tracker = OnlineTracker(tracking_model) if tracking_model is not None else None
+        semantic = getattr(model, "task", None) == "semantic"
         trails = {}
         while not self._stop and not self.isInterruptionRequested():
             if self._busy:
@@ -321,7 +346,9 @@ class _Runner(QThread):
             cam_fails = 0
             t0 = time.perf_counter()
             track_ids = None
-            if tracker is None:
+            if semantic:
+                mask = model.predict_mask(img)
+            elif tracker is None:
                 dets = model.predict(img, self.conf, self.iou)
             else:
                 dets = predict_tracking_boxes(model, img, self.conf, self.iou)
@@ -336,7 +363,7 @@ class _Runner(QThread):
                     if trail is None:
                         trail = trails[track_id] = deque(maxlen=_TRAIL_FRAMES)
                     trail.append((frame_index, center))
-            vis = draw_dets(img.copy(), dets, self.names, track_ids, trails)
+            vis = draw_semantic(img, mask, self.names) if semantic else draw_dets(img.copy(), dets, self.names, track_ids, trails)
             if exporter is not None:
                 exporter.write(vis, fps_src)
                 self.written_frames = exporter.frames
@@ -383,16 +410,20 @@ class _Bench(QThread):
             model = autolabel.load_model(self.model_path, self.imgsz, cancel=self.isInterruptionRequested)
             frame = self._grab()
             img = frame if frame is not None else np.random.randint(0, 255, (self.imgsz, self.imgsz, 3), np.uint8)
+            if getattr(model, "task", None) == "semantic":
+                predict = lambda: model.predict_mask(img)
+            else:
+                predict = lambda: model.predict(img, 0.25, 0.45)
             for _ in range(5):
                 if self.isInterruptionRequested():
                     return
-                model.predict(img, 0.25, 0.45)
+                predict()
             ts = []
             for _ in range(60):
                 if self.isInterruptionRequested():
                     return
                 t = time.perf_counter()
-                model.predict(img, 0.25, 0.45)
+                predict()
                 ts.append((time.perf_counter() - t) * 1000)
             ts.sort()
             self.done.emit({"mean": statistics.mean(ts), "median": statistics.median(ts), "p95": ts[int(len(ts) * 0.95) - 1],

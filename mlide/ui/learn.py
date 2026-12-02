@@ -189,8 +189,11 @@ class AdvisorDialog(QDialog):
 
 # =============================================================================== графики
 def fill_quality_chart(chart, S):
-    """Детекция: mAP50, precision, recall. Классификация (нет mAP, есть accuracy): точность top-1."""
-    if S.get("acc") and not any(v for v in S["map50"] if v is not None):
+    """Select quality metrics for the trained task."""
+    if any(v is not None for v in S.get("miou", [])):
+        chart.series = [("miou", "mIoU", "#2ecc71"), ("pixel_acc", "Точность по пикселям", "#a29bfe")]
+        chart.set_data(S["epoch"], {"miou": S["miou"], "pixel_acc": S["pixel_acc"]})
+    elif any(v is not None for v in S.get("acc", [])) and not any(v is not None for v in S["map50"]):
         chart.series = [("acc", "точность top-1 (accuracy)", "#2ecc71")]
         chart.set_data(S["epoch"], {"acc": S["acc"]})
     else:

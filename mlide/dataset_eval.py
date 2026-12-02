@@ -36,7 +36,7 @@ class EvaluationCounts:
 
 
 def annotations_for_task(annotations, task):
-    kind = {"segment": "poly", "obb": "obb", "pose": "pose"}.get(task)
+    kind = {"segment": "poly", "semantic": "poly", "obb": "obb", "pose": "pose"}.get(task)
     return [annotation for annotation in annotations
             if not annotation.suggested and (kind is None or annotation.kind == kind)]
 
@@ -68,7 +68,7 @@ def check_model_task(model, task):
     known = getattr(model, "task", None) or getattr(getattr(model, "model", None), "task", None)
     if known is None and getattr(model, "_cls_pre", False):
         known = "classify"
-    if known and known != task and (task != "detect" or known == "classify"):
+    if known and known != task and (task != "detect" or known in {"classify", "semantic", "depth"}):
         raise ValueError("Тип модели не соответствует выбранной задаче.")
 
 

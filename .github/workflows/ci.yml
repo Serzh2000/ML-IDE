@@ -42,6 +42,14 @@ jobs:
           PYTHONIOENCODING: utf-8
           QT_QPA_PLATFORM: offscreen
         run: python tests/test_dataset_eval.py
+      - name: Semantic masks and model backends
+        env:
+          PYTHONIOENCODING: utf-8
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tests/test_semantic.py
+          python tests/test_new_model_backends.py
       - name: Portable mode and language test
         env:
           PYTHONIOENCODING: utf-8

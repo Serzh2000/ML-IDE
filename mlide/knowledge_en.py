@@ -378,15 +378,16 @@ def _col(row, *keys):
 
 def parse_rows(rows):
     """rows: list[dict] from results.csv -> dict of series."""
-    S = {k: [] for k in ("epoch", "tbox", "tcls", "vbox", "vcls", "p", "r", "map50", "map", "acc", "b_map50", "b_map")}
+    S = {k: [] for k in ("epoch", "tbox", "tcls", "vbox", "vcls", "p", "r", "map50", "map", "acc",
+                         "miou", "pixel_acc", "b_map50", "b_map")}
     for r in rows:
         ep = _col(r, "epoch")
         if ep is None:
             continue
         S["epoch"].append(ep)
-        S["tbox"].append(_col(r, "train/box_loss", "train/loss"))          # train/loss - классификация
+        S["tbox"].append(_col(r, "train/box_loss", "train/ce_loss", "train/loss"))
         S["tcls"].append(_col(r, "train/cls_loss"))
-        S["vbox"].append(_col(r, "val/box_loss", "val/loss"))
+        S["vbox"].append(_col(r, "val/box_loss", "val/ce_loss", "val/loss"))
         S["vcls"].append(_col(r, "val/cls_loss"))
         # segmentation: mask quality (M) is the main metric; pose: keypoint quality (P); boxes (B) stay a separate series
         S["p"].append(_col(r, "metrics/precision(M)", "metrics/precision(P)", "metrics/precision(B)"))
@@ -396,6 +397,8 @@ def parse_rows(rows):
         S["b_map50"].append(_col(r, "metrics/mAP50(B)"))
         S["b_map"].append(_col(r, "metrics/mAP50-95(B)"))
         S["acc"].append(_col(r, "metrics/accuracy_top1"))
+        S["miou"].append(_col(r, "metrics/mIoU"))
+        S["pixel_acc"].append(_col(r, "metrics/pixel_acc"))
     return S
 
 
@@ -427,6 +430,11 @@ def explain_training(S, total_epochs, finished=False):
                 "validation (val) data - the metrics on the right are built from it."))
 
     acc = _clean(S.get("acc", []))
+    miou = _clean(S.get("miou", []))
+    if miou:
+        out.append(("info", "Quality right now",
+                    f"mIoU = {miou[-1]:.3f}. This is the mean mask overlap across classes. "
+                    f"Best during training: {max(miou):.3f}."))
     if acc and not _clean(S["map50"]):                       # image classification
         v = acc[-1]
         band = "weak" if v < 0.5 else "medium" if v < 0.8 else "good" if v < 0.95 else "excellent"
@@ -501,7 +509,11 @@ def explain_training(S, total_epochs, finished=False):
             out.append(("ok", f"Precision {p[-1]:.2f} and Recall {r[-1]:.2f} are balanced",
                         "The model tends neither to miss objects nor to invent extra ones."))
 
-    if finished:
+    if finished and miou:
+        out.append(("ok", "Training finished",
+                    "Open Training results and inspect the color mask on a new image. "
+                    "The <code>best.pt</code> checkpoint is selected by maximum mIoU."))
+    elif finished:
         out.append(("ok", "Training finished",
                     "Results are in the runs/… folder: weights/best.pt (the best model), results.png (charts), "
                     "confusion_matrix.png (which classes get mixed up). train.py has also made best.onnx - load it into "

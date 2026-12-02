@@ -100,7 +100,7 @@ def check_end_to_end_geometry():
     model.input_name = "image"
     model.kpt_shape = (2, 3)
     model.size = (64, 64)
-    model._cls_pre = model.nhwc = model.fp16 = False
+    model._cls_pre = model.nhwc = model.fp16 = model.rtdetr = False
     img = np.zeros((32, 64, 3), dtype=np.uint8)
     first = [10, 20, 28, 36, 0.92, 1]
     second = [10, 20, 28, 36, 0.89, 1]

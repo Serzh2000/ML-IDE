@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
                                QMessageBox, QProgressBar, QPushButton, QTableWidget, QTableWidgetItem, QWidget)
 
-from .. import autolabel, dataset_eval, imgio
+from .. import autolabel, dataset_eval, imgio, semantic
 from ..formats import TASK_OF
 from ..i18n import T
 from . import winflags
@@ -109,8 +109,15 @@ class _Worker(QThread):
 
     def _evaluate(self, model):
         dataset_eval.check_model_task(model, self.task)
-        mapping = dataset_eval.class_mapping(getattr(model, "names", None), self.names)
-        result = dataset_eval.EvaluationCounts()
+        model_names = getattr(model, "names", None)
+        if self.task == "semantic":
+            names = semantic.semantic_names(self.names)
+            mapping = dataset_eval.class_mapping(semantic.mask_model_names(model_names),
+                                                 [semantic.canonical_mask_name(name) for name in names])
+            result = semantic.SemanticMetrics(names)
+        else:
+            mapping = dataset_eval.class_mapping(model_names, self.names)
+            result = dataset_eval.EvaluationCounts()
         skipped = 0
         for index, (path, annotations, tag) in enumerate(self.todo, 1):
             if self._cancel:
@@ -120,6 +127,14 @@ class _Worker(QThread):
                 image = imgio.imread(path)
             except (OSError, ValueError):
                 skipped += 1
+                continue
+            if self.task == "semantic":
+                height, width = image.shape[:2]
+                target = semantic.rasterize_regions(annotations, width, height, self.names)
+                accuracy = result.add(target, model.predict_mask(image), mapping)
+                if accuracy is not None and accuracy < 1:
+                    error = 1 - accuracy
+                    self.row.emit(path, error, f"{T('Доля пикселей с ошибкой')}: {error:.1%}")
                 continue
             preds = model.predict(image, 0 if self.task == "classify" else self.conf, 0.45)
             counts = dataset_eval.evaluate_frame(self.task, annotations, tag, preds, mapping=mapping,
@@ -157,6 +172,8 @@ class _Worker(QThread):
                 self._evaluate(model)
                 self.done.emit()
                 return
+            if getattr(model, "task", None) == "semantic":
+                raise ValueError(T("Выберите режим оценки и задачу «Семантическая сегментация»."))
             for k, (path, gt, tag) in enumerate(todo):
                 if self._cancel:
                     break
@@ -233,9 +250,11 @@ class ReviewDialog(QDialog):
         options.setContentsMargins(0, 0, 0, 0)
         self.task = QComboBox()
         for name, value in (("Детекция", "detect"), ("Сегментация", "segment"), ("Повёрнутые рамки", "obb"),
-                            ("Ключевые точки", "pose"), ("Классификация", "classify")):
+                            ("Ключевые точки", "pose"), ("Классификация", "classify"),
+                            ("Семантическая сегментация", "semantic")):
             self.task.addItem(name, value)
-        self.task.setCurrentIndex(self.task.findData(TASK_OF[_guess_format(project)]))
+        task = "semantic" if project.export.get("fmt") == "ultra_sem" else TASK_OF[_guess_format(project)]
+        self.task.setCurrentIndex(self.task.findData(task))
         self.iou = QDoubleSpinBox()
         self.iou.setRange(0.05, 1.0)
         self.iou.setSingleStep(0.05)
@@ -290,9 +309,9 @@ class ReviewDialog(QDialog):
         evaluation = self.mode.currentIndex() == 2
         self.eval_options.setVisible(evaluation)
         self.eval_note.setVisible(evaluation)
-        classification = evaluation and self.task.currentData() == "classify"
-        self.conf.setEnabled(not classification)
-        self.iou.setEnabled(not classification)
+        thresholds = not evaluation or self.task.currentData() not in {"classify", "semantic"}
+        self.conf.setEnabled(thresholds)
+        self.iou.setEnabled(thresholds)
         self.table.setHorizontalHeaderLabels(["Изображение", "Ошибки", "Что заметила модель"] if evaluation else
                                              ["Изображение", "Подозрительность", "Что заметила модель"])
 
@@ -323,14 +342,21 @@ class ReviewDialog(QDialog):
         self.worker.start()
 
     def _metrics(self, counts, skipped):
-        def percent(value, total):
-            return f"{value / total:.1%}" if total else "—"
+        def percent(value, total=1):
+            return f"{value / total:.1%}" if value is not None and total else "—"
 
         lines = [f"{T('Изображений оценено')}: {counts.images}"]
         if skipped:
             lines[0] += f". {T('Не удалось прочитать')}: {skipped}"
         if self.worker.task == "classify":
             lines.append(f"Top-1 accuracy: {percent(counts.matches, counts.images)} ({counts.matches}/{counts.images})")
+        elif self.worker.task == "semantic":
+            accuracy, miou = counts.pixel_accuracy, counts.miou
+            lines.append(f"{T('Точность по пикселям')}: {percent(accuracy)} · mIoU: {percent(miou)}")
+            classes = [f"{name} {value:.1%}" for name, value in zip(counts.names, counts.per_class_iou)
+                       if value is not None]
+            if classes:
+                lines.append(f"{T('IoU по классам')}: {', '.join(classes)}")
         else:
             lines.append(f"Precision: {percent(counts.matches, counts.predictions)} · Recall: {percent(counts.matches, counts.labels)} · "
                          f"{T('Средний IoU')}: {percent(counts.overlap_sum, counts.matches)}")
