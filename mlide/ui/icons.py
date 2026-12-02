@@ -76,9 +76,9 @@ def data_uri(name: str, color: str, size: int = 16) -> str:
     return "data:image/png;base64," + base64.b64encode(bytes(buf.data())).decode("ascii")
 
 
-STATUS_COLOR = {"ok": "#3fb950", "warn": "#f0a030", "info": "#58a6ff"}          # в светлой теме темнеют через style.chart_color
+STATUS_COLOR = {"ok": "#3fb950", "warn": "#f0a030"}  # Светлая тема уточняет цвета через style.chart_color.
 
 
 def status_img(level: str, size: int = 16) -> str:
     """HTML-тег значка статуса (галочка / предупреждение / информация) вместо эмодзи."""
-    return f'<img src="{data_uri(level, STATUS_COLOR[level], size)}" width="{size}" height="{size}" style="vertical-align:middle">'
+    return f'<img src="{data_uri(level, STATUS_COLOR.get(level, style.MUTED), size)}" width="{size}" height="{size}">'

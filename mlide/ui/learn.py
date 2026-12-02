@@ -79,17 +79,16 @@ PROC_ERRORS = {
 }
 
 
-COLOR = {"ok": "#3fb950", "warn": "#f0a030", "info": "#58a6ff"}
-
-
 def cards_html(items):
-    """items: (level, title, text) -> html с цветными карточками."""
-    out = []
-    for lvl, title, text in items:
-        out.append(f"<table width='100%' cellpadding='6' style='margin-bottom:6px'><tr>"
-                   f"<td width='4' bgcolor='{COLOR[lvl]}'></td><td>"
-                   f"<b>{icons.status_img(lvl)}&nbsp;{title}</b><br>{text}</td></tr></table>")
-    return "".join(out)
+    """Render status messages with a compact icon and an aligned heading and body."""
+    rows = []
+    for level, title, text in items:
+        rows.append(
+            f"<tr><td width='24' valign='top' style='padding:2px 6px 0 4px'>{icons.status_img(level, 14)}</td>"
+            f"<td valign='top' style='padding:0 6px 12px 0'>"
+            f"<p style='margin:0 0 3px 0'><b>{title}</b></p>{text}</td></tr>"
+        )
+    return f"<table width='100%' cellspacing='0' cellpadding='0'>{''.join(rows)}</table>" if rows else ""
 
 
 # =============================================================================== справочник

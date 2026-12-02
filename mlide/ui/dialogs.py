@@ -252,7 +252,8 @@ class ExportWorker(QThread):
     def run(self):
         try:
             msg = export_dataset(self.project, self.opts,
-                                 lambda i, n, m: (self.progress.emit(i, n, m), not self._cancel)[1])
+                                 lambda i, n, m: (self.progress.emit(i, n, m), not self._cancel)[1],
+                                 cancel=lambda: self._cancel)
             self.done.emit(msg)
         except Cancelled:
             self.failed.emit("Отменено.")
@@ -446,6 +447,7 @@ class ExportDialog(QDialog):
         self.model_path.textChanged.connect(self._training_controls)
         self._fmt_changed()
         self.worker = None
+        self._pending_export_settings = None
         add_tips(self, {
             self.fmt: "В каком формате сохранить датасет. Для YOLOv5/v8/v9/v10/v11/v12/26 выбирайте Ultralytics: формат меток у них одинаковый. Detection - рамки, Segmentation - контуры, OBB - повёрнутые рамки.",
             self.out: "Папка, куда будет записан датасет (images/, labels/, data.yaml, train.py). Лучше выбирать пустую.",
@@ -578,14 +580,13 @@ class ExportDialog(QDialog):
                                      "в runs/ сохранятся. Продолжить?")
             if r != QMessageBox.Yes:
                 return
-        self.project.export = {
+        self._pending_export_settings = {
             "fmt": o.fmt, "out_dir": o.out_dir, "train_pct": o.train, "val_pct": o.val, "test_pct": o.test,
             "seed": o.seed, "include_unlabeled": o.include_unlabeled, "only_reviewed": o.only_reviewed,
             "preset": self.preset.currentData(), "bake_aug": o.bake_aug, "online_aug": o.online_aug,
             "script": o.write_train_script, "family": o.family, "size": o.size, "epochs": o.epochs,
             "imgsz": o.imgsz, "batch": o.batch, "freeze": o.freeze, "lr0": o.lr0, "patience": o.patience, "group_split": o.group_split,
             "model_init": o.model_init, "model_path": o.model_path}
-        self.project.dirty = True
         self.go.setEnabled(False)
         self.bar.setVisible(True)
         self.worker = ExportWorker(self.project, o)
@@ -596,11 +597,16 @@ class ExportDialog(QDialog):
         self.worker.start()
 
     def _done(self, msg):
+        if self._pending_export_settings is not None:
+            self.project.export.update(self._pending_export_settings)
+            self.project.dirty = True
+            self._pending_export_settings = None
         self.bar.setValue(self.bar.maximum())
         self.status.setText(msg)
         self.go.setEnabled(True)
 
     def _failed(self, msg):
+        self._pending_export_settings = None
         self.status.setText(f"<span style='color:#ff6b6b'>{msg}</span>")
         self.go.setEnabled(True)
 

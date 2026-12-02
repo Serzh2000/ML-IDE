@@ -8,11 +8,38 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - name: Validate release tag and publication state
+        id: release_version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw "Expected a stable vMAJOR.MINOR.PATCH tag, got $tag" }
+          $version = $tag.Substring(1)
+          $pythonVersion = [regex]::Matches((Get-Content -Raw mlide/__init__.py), '(?m)^__version__\s*=\s*"([^"]+)"\s*$')
+          $innoVersion = [regex]::Matches((Get-Content -Raw installer/ML-IDE.iss), '(?m)^#define\s+MyAppVersion\s+"([^"]+)"\s*$')
+          if ($pythonVersion.Count -ne 1 -or $pythonVersion[0].Groups[1].Value -cne $version -or
+              $innoVersion.Count -ne 1 -or $innoVersion[0].Groups[1].Value -cne $version) {
+            throw "Tag $tag must match the versions in mlide/__init__.py and installer/ML-IDE.iss"
+          }
+          $filter = '.[] | select(.tag_name == "' + $tag + '") | .draft'
+          $releaseState = @(gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq $filter)
+          if ($releaseState.Count -gt 1 -or ($releaseState.Count -eq 1 -and $releaseState[0] -cne 'true')) {
+            throw "Refusing to overwrite published release $tag"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: "3.12"
@@ -46,9 +73,11 @@ jobs:
       - name: Self-test of the built exe
         shell: pwsh
         run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
           $app = Start-Process -FilePath "dist/ML IDE/ML IDE.exe" -ArgumentList "--selftest","st.txt" -WindowStyle Hidden -Wait -PassThru
           Get-Content st.txt
-          if ($app.ExitCode -ne 0 -or (Select-String -Path st.txt -Pattern "FAIL")) { throw "selftest failed" }
+          if ($app.ExitCode -ne 0 -or (Select-String -LiteralPath st.txt -Pattern 'FAIL') -or
+              (Get-Content -LiteralPath st.txt) -cnotcontains "ML IDE: $version") { throw 'Built app failed self-test or version check' }
       - name: Portable zip
         shell: pwsh
         run: |
@@ -84,6 +113,21 @@ jobs:
             if ($mode -eq 'portable') {
               Set-Content -LiteralPath (Join-Path $target 'portable.flag') -Value 'keep this marker'
               $setupArgs += '/MLIDE_PORTABLE_UPDATE=1'
+              Copy-Item -LiteralPath "$env:SystemRoot/System32/PING.EXE" -Destination $app -Force
+              $oldHash = (Get-FileHash -LiteralPath $app).Hash
+              $holder = Start-Process -FilePath $app -ArgumentList @('-t', '127.0.0.1') -PassThru -WindowStyle Hidden
+              $lockLog = Join-Path $target 'locked-setup.log'
+              try {
+                $locked = Start-Process -FilePath $setup -ArgumentList ($setupArgs + "/LOG=`"$lockLog`"") -PassThru -WindowStyle Hidden
+                if (-not $locked.WaitForExit(60000) -or $locked.ExitCode -ne 7 -or $holder.HasExited -or
+                    (Get-FileHash -LiteralPath $app).Hash -ne $oldHash) {
+                  if (Test-Path -LiteralPath $lockLog) { Get-Content -LiteralPath $lockLog -Tail 30 }
+                  throw 'Portable update must reject a running copy before changing files'
+                }
+              } finally {
+                if (-not $holder.HasExited) { Stop-Process -InputObject $holder }
+                if (-not $holder.WaitForExit(10000)) { throw 'Could not stop the lock fixture' }
+              }
             }
             $log = Join-Path $target 'setup.log'
             $setupArgs += "/LOG=`"$log`""
@@ -96,10 +140,25 @@ jobs:
             if ((Get-Content -LiteralPath (Join-Path $target 'data/sentinel.txt')) -ne 'previous settings') { throw "Missing settings after $mode update" }
             if ($mode -eq 'portable' -and ((Get-Content -LiteralPath (Join-Path $target 'portable.flag')) -ne 'keep this marker' -or
                 (Test-Path -LiteralPath (Join-Path $target 'unins000.exe')))) { throw 'Portable update changed the installation mode' }
+            if ($mode -eq 'installed' -and -not (Test-Path -LiteralPath (Join-Path $target 'unins000.exe'))) {
+              throw 'Installed update did not install an uninstaller'
+            }
+            $selftest = Join-Path $target 'selftest.txt'
+            $updated = Start-Process -FilePath $app -ArgumentList @('--selftest', "`"$selftest`"") -PassThru -WindowStyle Hidden
+            if (-not $updated.WaitForExit(90000) -or $updated.ExitCode -ne 0 -or
+                -not (Test-Path -LiteralPath $selftest) -or (Select-String -LiteralPath $selftest -Pattern 'FAIL') -or
+                (Get-Content -LiteralPath $selftest) -cnotcontains "ML IDE: $version") {
+              if (Test-Path -LiteralPath $selftest) { Get-Content -LiteralPath $selftest }
+              throw "Updated $mode app failed self-test or version check"
+            }
           }
       - name: Create update metadata
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $tag = $env:GITHUB_REF_NAME
           $version = $tag.TrimStart('v')
           $repo = "https://github.com/$env:GITHUB_REPOSITORY"
@@ -130,13 +189,63 @@ jobs:
             history = $history
             assets = $assets
           } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 'update.json'
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2
+          $filter = '.[] | select(.tag_name == "' + $tag + '") | .draft'
+          $releaseState = @(gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq $filter)
+          if ($releaseState.Count -gt 1 -or ($releaseState.Count -eq 1 -and $releaseState[0] -cne 'true')) {
+            throw "Refusing to overwrite published release $tag"
+          }
+      - name: Upload assets to draft release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2
+        id: upload
         with:
+          draft: true
+          prerelease: false
           files: |
-            ML-IDE-*-portable.zip
-            dist/ML-IDE-*-setup.exe
+            ML-IDE-${{ steps.release_version.outputs.version }}-portable.zip
+            dist/ML-IDE-${{ steps.release_version.outputs.version }}-setup.exe
             update.json
           name: ML IDE ${{ github.ref_name }}
           body_path: release-notes.md
           fail_on_unmatched_files: true
           generate_release_notes: true
+      - name: Verify draft assets and publish as latest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.upload.outputs.id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+          if ($env:RELEASE_ID -notmatch '^[1-9][0-9]*$') { throw 'Missing uploaded draft release ID' }
+          $releaseApi = "repos/$env:GITHUB_REPOSITORY/releases/$env:RELEASE_ID"
+          $release = gh api $releaseApi | ConvertFrom-Json
+          if ($release.tag_name -cne $tag -or $release.draft -ne $true) {
+            throw "Expected a draft release for $tag"
+          }
+          $localFiles = Get-Item -LiteralPath @("dist/ML-IDE-$version-setup.exe", "ML-IDE-$version-portable.zip", 'update.json')
+          $expected = @{}
+          foreach ($file in $localFiles) {
+            $expected[$file.Name] = @{
+              size = $file.Length
+              digest = "sha256:$((Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant())"
+            }
+          }
+          for ($attempt = 0; $attempt -lt 6; $attempt++) {
+            $uploaded = @(gh api --paginate "$releaseApi/assets?per_page=100" --jq '.[] | {name, size, digest, state}' |
+              ForEach-Object { $_ | ConvertFrom-Json })
+            $matching = @($uploaded | Where-Object {
+              $entry = $expected[$_.name]
+              $entry -and ($_.name -cin $localFiles.Name) -and $_.state -ceq 'uploaded' -and
+                $_.size -eq $entry.size -and $_.digest -ceq $entry.digest
+            })
+            if ($uploaded.Count -eq $expected.Count -and $matching.Count -eq $expected.Count -and
+                @($matching.name | Sort-Object -Unique).Count -eq $expected.Count) { break }
+            if ($attempt -eq 5) { throw "Uploaded assets do not match the three local release files: $($uploaded | ConvertTo-Json -Compress)" }
+            Start-Sleep -Seconds 5
+          }
+          $published = gh api --method PATCH $releaseApi -F draft=false -F prerelease=false -f make_latest=true | ConvertFrom-Json
+          if ($published.tag_name -cne $tag -or $published.draft -ne $false -or $published.prerelease -ne $false) {
+            throw "GitHub did not publish $tag as a stable release"
+          }

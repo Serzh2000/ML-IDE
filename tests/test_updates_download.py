@@ -121,6 +121,7 @@ def test_notes_cover_skipped_versions():
                                         "## v0.8.1\n\nOlder changes")
     assert latest["body"] == "Latest changes"
     assert updates.check("0.9.1", lambda: latest)["latest"]["body"] == "Latest changes"
+    assert updates.check("0.8.0", lambda: {"tag": 812})["status"] == "error"
 
 
 def test_download_verifies_before_replacing():
@@ -128,10 +129,14 @@ def test_download_verifies_before_replacing():
     latest = {"tag": TAG, "assets": [asset]}
     progress = []
 
+    class IncrementalResponse(Response):
+        def read(self, size=-1):
+            raise AssertionError("A blocking full-buffer read was used")
+
     def open_release(request, timeout):
         assert request.full_url == asset["url"] and request.get_method() == "GET"
         assert request.get_header("Accept-encoding") == "identity" and timeout == 7
-        return Response(CONTENTS, headers={"Content-Length": str(len(CONTENTS))})
+        return IncrementalResponse(CONTENTS, headers={"Content-Length": str(len(CONTENTS))})
 
     with tempfile.TemporaryDirectory() as root:
         destination = Path(root) / "обновление.exe"

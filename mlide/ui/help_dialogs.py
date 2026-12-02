@@ -6,11 +6,13 @@ import re
 import shutil
 import subprocess
 import sys
+from contextlib import contextmanager
 from html import escape
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
+from time import time
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, QStandardPaths, QThread, QTimer, Qt, QUrl, Signal
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QStandardPaths, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
@@ -335,36 +337,61 @@ def torch_cuda_plan(driver_cuda: str, probe=probe_index) -> dict:
 
 
 # --------------------------------------------------------------------------- проверка обновлений
-class _UpdateWorker(QThread):
+def _update_job(latest, asset, destination, stop, state):
+    """Run network I/O without retaining Qt objects from the application."""
+    if destination is None:
+        state["result"] = updates.check(__version__)
+        return
+
+    def report(done, total):
+        state["progress"] = done / total
+
+    try:
+        updates.download_update(latest, asset, destination, progress=report, cancel=stop.is_set, timeout=8)
+    except Exception as error:
+        result = {"status": "cancelled"} if stop.is_set() else {"status": "error", "error": str(error)}
+    else:
+        result = {"status": "saved", "path": destination}
+    state["result"] = result
+
+
+class _UpdateWorker(QObject):
     done = Signal(dict)
     progress = Signal(float)
 
     def __init__(self, latest=None, asset=None, destination=None):
         super().__init__(QGuiApplication.instance())
         self.latest, self.asset, self.destination = latest, asset, destination
+        self._stop = Event()
+        self._state = {}
+        self._last_progress = None
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._poll)
 
     def start(self):
         QGuiApplication.instance().aboutToQuit.connect(self.shutdown)
-        self.finished.connect(self.deleteLater)
-        super().start()
+        self._timer.start(40)
+        Thread(target=_update_job, args=(self.latest, self.asset, self.destination, self._stop, self._state),
+               daemon=True).start()
+
+    def requestInterruption(self):
+        self._stop.set()
 
     def shutdown(self):
         self.requestInterruption()
-        self.wait()
+        self._timer.stop()
+        self.deleteLater()
 
-    def run(self):
-        if self.destination is None:
-            self.done.emit(updates.check(__version__))
-            return
-        try:
-            updates.download_update(self.latest, self.asset, self.destination,
-                                    progress=lambda done, total: self.progress.emit(done / total),
-                                    cancel=self.isInterruptionRequested, timeout=8)
-        except Exception as error:
-            result = {"status": "cancelled"} if self.isInterruptionRequested() else {"status": "error", "error": str(error)}
-        else:
-            result = {"status": "saved", "path": self.destination}
-        self.done.emit(result)
+    def _poll(self):
+        result = self._state.get("result")
+        progress = self._state.get("progress")
+        if progress is not None and progress != self._last_progress:
+            self._last_progress = progress
+            self.progress.emit(progress)
+        if result is not None:
+            self._timer.stop()
+            self.done.emit(result)
+            self.deleteLater()
 
 
 def start_update_check(on_result):
@@ -374,9 +401,38 @@ def start_update_check(on_result):
     return worker
 
 
-def launch_update_installer(installer, installation_dir, portable):
+@contextmanager
+def _locked_update_file(path):
+    """Open the installer for reading, denying writes and renames through the launch."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel.CreateFileW
+    create_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+    # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL.
+    handle = create_file(str(path), 0x80000000, 1, None, 3, 0x80, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        close_handle(handle)
+        raise
+    with os.fdopen(descriptor, "rb") as file:
+        yield file
+
+
+def launch_update_installer(installer, installation_dir, portable, latest, asset):
     if sys.platform != "win32":
         raise OSError(T("Установщик обновления доступен для Windows."))
+    installer = installer.resolve(strict=True)
     args = []
     if installation_dir is not None:
         language = "russian" if lang() == "ru" else "english"
@@ -387,23 +443,39 @@ def launch_update_installer(installer, installation_dir, portable):
     from os import startfile
     reset_key = "PYINSTALLER_RESET_ENVIRONMENT"
     previous = os.environ.get(reset_key)
-    os.environ[reset_key] = "1"
-    try:
-        with paths.child_launch():
-            startfile(str(installer), "open", subprocess.list2cmdline(args), str(installer.parent))
-    finally:
-        if previous is None:
-            os.environ.pop(reset_key, None)
-        else:
-            os.environ[reset_key] = previous
+    with _locked_update_file(installer) as file:
+        if not updates.verify_update_stream(latest, asset, file):
+            raise OSError(T("Скачанный файл изменён или удалён. Скачайте его снова."))
+        os.environ[reset_key] = "1"
+        try:
+            with paths.child_launch():
+                startfile(str(installer), "open", subprocess.list2cmdline(args), str(installer.parent))
+        finally:
+            if previous is None:
+                os.environ.pop(reset_key, None)
+            else:
+                os.environ[reset_key] = previous
 
 
-def _update_destination():
+def _update_destination(asset):
     cache = QStandardPaths.writableLocation(QStandardPaths.CacheLocation)
     root = paths.portable_root() or (Path(cache) if cache else Path.home() / ".mlide")
     folder = root / "updates"
     folder.mkdir(parents=True, exist_ok=True)
-    return folder / "ML IDE Update.exe"
+    cutoff = time() - 7 * 86400
+    try:
+        for path in folder.iterdir():
+            if path.name != "ML IDE Update.exe" and not re.fullmatch(
+                    r"ML-IDE-[0-9.]+-setup-[0-9a-f]{16}\.exe|\.mlide-update-[\w-]+\.part", path.name):
+                continue
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return folder / f"{Path(asset['name']).stem}-{asset['digest'][7:23]}.exe"
 
 
 class UpdateDialog(QDialog):
@@ -469,8 +541,11 @@ class UpdateDialog(QDialog):
         notes = re.sub(r"(?m)^#{1,6}\s+", "", notes).replace("**", "").replace("`", "")
         detail = (f"{escape(self.asset['name'])} ({self.asset['size'] / 1048576:.0f} {T('МБ')})"
                   if self.asset else T("Загрузка доступна на странице релиза."))
-        self.view.setHtml(cards_html([("ok", T("Доступна новая версия ") + escape(tag), detail),
-                                      ("info", T("Что нового"), escape(notes).replace("\n", "<br>") or T("См. страницу релиза."))]))
+        # Translate the interface labels and keep the release author's text as written.
+        self.view.document().setHtml(cards_html([
+            ("ok", T("Доступна новая версия ") + escape(tag), detail),
+            ("info", T("Что нового"), escape(notes).replace("\n", "<br>") or T("См. страницу релиза.")),
+        ]))
 
     def _download_or_open(self):
         if self.download_worker is not None:
@@ -481,7 +556,7 @@ class UpdateDialog(QDialog):
             self._open_saved_update()
             return
         try:
-            destination = _update_destination()
+            destination = _update_destination(self.asset)
         except OSError as error:
             self.status.setText(T("Не удалось скачать обновление.") + " " + str(error))
             self.status.show()
@@ -520,7 +595,7 @@ class UpdateDialog(QDialog):
             self.status.setText(T("Скачанный файл изменён или удалён. Скачайте его снова."))
             return
         if self.apply_update is not None:
-            self.apply_update(self.saved_path)
+            self.apply_update(self.saved_path, self.latest, self.asset)
 
     def reject(self):
         for worker in (self.worker, self.download_worker):

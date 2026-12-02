@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
-from time import monotonic
+from time import monotonic, time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -20,7 +20,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QProcess, QTime
 from PySide6.QtWidgets import QApplication, QPushButton
 from shiboken6 import isValid
 
-from mlide import updates
+from mlide import i18n, updates
 from mlide.ui import help_dialogs as H
 
 
@@ -60,8 +60,7 @@ def _managed(widget):
                 assert process.waitForFinished(5000)
         widget.close()
         for worker in _app().findChildren(H._UpdateWorker):
-            worker.requestInterruption()
-            assert worker.wait(8000), "Update worker did not finish"
+            worker.shutdown()
         if isValid(widget):
             widget.deleteLater()
         _drain()
@@ -146,6 +145,20 @@ def test_update_dialog_renders():
         assert not dialog.open_btn.isEnabled()
 
 
+def test_update_dialog_preserves_release_note_language():
+    original_language = i18n.lang()
+    note = "Проверка обновления из окна приложения."
+    i18n.set_language("en")
+    try:
+        assert i18n.T(note) != note  # Exercise the case where the widget translator would change the notes.
+        latest = {**_latest(), "body": f"{note}\n<b>literal</b>"}
+        with _managed(H.UpdateDialog(result={"status": "new", "latest": latest})) as dialog:
+            text = dialog.view.toPlainText()
+            assert "What’s new" in text and note in text and "<b>literal</b>" in text
+    finally:
+        i18n.set_language(original_language)
+
+
 def test_update_download_and_apply():
     app = _app()
     latest = _latest()
@@ -172,11 +185,11 @@ def test_update_download_and_apply():
             assert dialog.progress.value() == 100 and dialog.progress.isHidden()
             assert "Файл скачан и проверен" in dialog.status.text()
             assert "Установить обновление" in dialog.download_btn.text()
-            destination.assert_called_once_with()
+            destination.assert_called_once_with(asset)
             transfer.assert_called_once()
             apply_update.assert_not_called()
             dialog.download_btn.click()
-            apply_update.assert_called_once_with(path)
+            apply_update.assert_called_once_with(path, latest, asset)
 
             path.write_bytes(b"edited")
             dialog.download_btn.click()
@@ -231,15 +244,64 @@ def test_update_download_cache_failure_leaves_retry_available():
 
 
 def test_update_destination_uses_installed_and_portable_caches():
+    asset, = _latest()["assets"]
     with tempfile.TemporaryDirectory() as folder:
         cache, portable = Path(folder) / "cache", Path(folder) / "portable" / "data"
         with patch.object(H.QStandardPaths, "writableLocation", return_value=str(cache)) as location:
             for portable_root, root in ((None, cache), (portable, portable)):
                 with patch.object(H.paths, "portable_root", return_value=portable_root):
-                    destination = H._update_destination()
-                assert destination == root / "updates" / "ML IDE Update.exe"
+                    destination = H._update_destination(asset)
+                    other = H._update_destination({**asset, "digest": "sha256:" + "a" * 64})
+                assert destination == root / "updates" / f"ML-IDE-9.9.9-setup-{asset['digest'][7:23]}.exe"
+                assert destination != other
                 assert destination.parent.is_dir()
             location.assert_called_with(H.QStandardPaths.CacheLocation)
+
+
+def test_update_cache_cleans_only_stale_update_artifacts():
+    asset, = _latest()["assets"]
+    with tempfile.TemporaryDirectory() as folder, patch.object(H.paths, "portable_root", return_value=Path(folder)):
+        destination = H._update_destination(asset)
+        stale = destination.parent / ".mlide-update-stale.part"
+        active = destination.parent / ".mlide-update-active.part"
+        legacy = destination.parent / "ML IDE Update.exe"
+        unrelated = destination.parent / "notes.txt"
+        old = time() - 8 * 86400
+        for path in (stale, active, legacy, unrelated):
+            path.touch()
+        for path in (stale, unrelated):
+            os.utime(path, (old, old))
+        assert H._update_destination(asset) == destination
+        assert not stale.exists() and active.exists() and legacy.exists() and unrelated.exists()
+        os.utime(legacy, (old, old))
+        H._update_destination(asset)
+        assert not legacy.exists()
+
+
+def test_update_shutdown_does_not_wait_for_network():
+    app = _app()
+    entered, release, finished = Event(), Event(), Event()
+    callback = Mock()
+
+    def blocked(current):
+        entered.set()
+        release.wait(5)
+        finished.set()
+        return {"status": "error", "error": "offline"}
+
+    with patch.object(updates, "check", side_effect=blocked):
+        worker = H.start_update_check(callback)
+        try:
+            assert entered.wait(1)
+            started = monotonic()
+            worker.shutdown()
+            assert monotonic() - started < 0.5
+            assert not finished.is_set()
+        finally:
+            release.set()
+            assert finished.wait(1)
+        _drain()
+        callback.assert_not_called()
 
 
 def test_startup_update_result_only_opens_new_release():
@@ -278,6 +340,8 @@ def test_apply_update_honors_close_and_targets_portable_install():
     from mlide.ui import main_window
 
     installer = Path("update.exe")
+    latest = _latest()
+    asset, = latest["assets"]
     with tempfile.TemporaryDirectory() as folder, _managed(main_window.MainWindow()) as window:
         window.show()
         target = Path(folder).resolve() / "ML IDE installation"
@@ -291,35 +355,74 @@ def test_apply_update_honors_close_and_targets_portable_install():
                     patch.object(main_window.sys, "frozen", True, create=True), \
                     patch.object(main_window.sys, "executable", str(target / "ML IDE.exe")), \
                     patch.object(window, "close", return_value=False) as close:
-                window._apply_update(installer)
+                window._apply_update(installer, latest, asset)
                 close.assert_called_once()
                 fake_app.quit.assert_not_called()
                 assert not hasattr(fake_app, "_pending_update")
                 close.return_value = True
-                window._apply_update(installer)
+                window._apply_update(installer, latest, asset)
                 fake_app.quit.assert_called_once()
-                assert fake_app._pending_update == (installer, target, portable)
+                assert fake_app._pending_update == (installer, target, portable, latest, asset)
 
 
 def test_update_installer_backend_flags():
-    installer = Path("Download Folder") / "update.exe"
     installation = Path("ML IDE portable")
+    latest = _latest()
+    asset, = latest["assets"]
+    lock_file = H._locked_update_file if os.name == "nt" else lambda path: path.open("rb")
 
     def verify_clean_restart(*_args):
         assert os.environ["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
 
-    for portable in (False, True):
+    with tempfile.TemporaryDirectory(prefix="Download Folder ") as folder:
+        installer = (Path(folder) / "update.exe").resolve()
+        installer.write_bytes(b"update")
+        for portable in (False, True):
+            with patch.object(H, "sys", SimpleNamespace(platform="win32")), \
+                    patch.object(H, "_locked_update_file", lock_file), \
+                    patch.dict(os.environ, {"PYINSTALLER_RESET_ENVIRONMENT": "previous"}), \
+                    patch.object(os, "startfile", side_effect=verify_clean_restart, create=True) as launch:
+                H.launch_update_installer(installer, installation, portable, latest, asset)
+                assert os.environ["PYINSTALLER_RESET_ENVIRONMENT"] == "previous"
+            path, action, arguments, directory = launch.call_args.args
+            assert path == str(installer) and action == "open" and directory == str(installer.parent)
+            assert "/MLIDE_UPDATE=1" in arguments and f"/MLIDE_PID={os.getpid()}" in arguments
+            assert subprocess.list2cmdline([f"/DIR={installation}"]) in arguments
+            for flag in ("/MLIDE_PORTABLE_UPDATE=1", "/CURRENTUSER"):
+                assert (flag in arguments) == portable
+
+        installer.write_bytes(b"edited")
         with patch.object(H, "sys", SimpleNamespace(platform="win32")), \
-                patch.dict(os.environ, {"PYINSTALLER_RESET_ENVIRONMENT": "previous"}), \
-                patch.object(os, "startfile", side_effect=verify_clean_restart, create=True) as launch:
-            H.launch_update_installer(installer, installation, portable)
-            assert os.environ["PYINSTALLER_RESET_ENVIRONMENT"] == "previous"
-        path, action, arguments, directory = launch.call_args.args
-        assert path == str(installer) and action == "open" and directory == str(installer.parent)
-        assert "/MLIDE_UPDATE=1" in arguments and f"/MLIDE_PID={os.getpid()}" in arguments
-        assert subprocess.list2cmdline([f"/DIR={installation}"]) in arguments
-        for flag in ("/MLIDE_PORTABLE_UPDATE=1", "/CURRENTUSER"):
-            assert (flag in arguments) == portable
+                patch.object(H, "_locked_update_file", lock_file), \
+                patch.object(os, "startfile", create=True) as launch:
+            try:
+                H.launch_update_installer(installer, installation, True, latest, asset)
+            except OSError as error:
+                assert "изменён или удалён" in str(error)
+            else:
+                raise AssertionError("A changed installer was accepted at handoff")
+            launch.assert_not_called()
+
+
+def test_handoff_file_lock_prevents_replace_and_write():
+    if os.name != "nt":
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        installer = Path(folder) / "update.exe"
+        replacement = Path(folder) / "replacement.exe"
+        installer.write_bytes(b"update")
+        replacement.write_bytes(b"edited")
+        with H._locked_update_file(installer) as file:
+            assert file.read() == b"update"
+            for modify in (lambda: installer.write_bytes(b"edited"), lambda: os.replace(replacement, installer)):
+                try:
+                    modify()
+                except PermissionError:
+                    pass
+                else:
+                    raise AssertionError("The installer was writable during final verification")
+        os.replace(replacement, installer)
+        assert installer.read_bytes() == b"edited"
 
 
 if __name__ == "__main__":

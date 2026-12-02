@@ -149,6 +149,30 @@ def test_export_dialog_initialization_modes():
         assert not dlg.family.model().item(dlg.family.findText("YOLO11")).isEnabled()
 
 
+def test_export_dialog_retains_other_settings_until_export_succeeds():
+    from mlide.model import Project
+    from mlide.ui import dialogs
+
+    project = Project()
+    initial = {"auto_model": "detector.onnx", "out_dir": "previous dataset", "family": "YOLO11"}
+    project.export = initial.copy()
+    project.dirty = False
+    with tempfile.TemporaryDirectory() as folder, _managed_dialog(dialogs.ExportDialog(project)) as dialog:
+        new_output = str(Path(folder) / "new dataset")
+        dialog.out.setText(new_output)
+        with patch.object(dialogs, "ExportWorker") as worker:
+            worker.return_value.isRunning.return_value = False
+            for error in ("fixture error", "Отменено."):
+                dialog._run()
+                assert project.export == initial and not project.dirty
+                dialog._failed(error)
+                assert project.export == initial and not project.dirty
+            dialog._run()
+            dialog._done("fixture success")
+        assert project.export["out_dir"] == new_output and project.dirty
+        assert project.export["auto_model"] == initial["auto_model"]
+
+
 def test_export_copies_checkpoint_and_removes_previous_copy_on_new_training_script():
     import numpy as np
     from mlide import imgio

@@ -6,6 +6,7 @@ import math
 import random
 import shutil
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -159,31 +160,6 @@ def _check_previous(project: Project, out: Path, fmt):
         if any(d in src.parents for d in owned):
             raise ValueError("Папка экспорта содержит исходные изображения проекта "
                              f"({src.parent}). Выберите для экспорта другую папку.")
-
-
-def _rm_readonly(func, path, _exc):
-    """Файлы с атрибутом «только чтение» (и занятые проводником) не должны оставлять папку наполовину удалённой."""
-    import os
-    import stat
-    try:
-        os.chmod(path, stat.S_IWRITE)
-        func(path)
-    except OSError:
-        pass
-
-
-def _remove_previous(out: Path, fmt):
-    for d in _owned_dirs(out, fmt):
-        if d.is_dir():
-            shutil.rmtree(d, onerror=_rm_readonly)
-    if fmt == "darknet":
-        for n in ("train.txt", "valid.txt", "test.txt"):
-            (out / n).unlink(missing_ok=True)
-
-
-def _clean_previous(project: Project, out: Path, fmt):
-    _check_previous(project, out, fmt)
-    _remove_previous(out, fmt)
 
 
 def _finite_ann(a) -> bool:
@@ -420,9 +396,89 @@ def _check_model_init_directory(directory: Path):
         raise ValueError("В папке экспорта уже есть каталог model_init. Выберите другую папку экспорта.")
 
 
-def export_dataset(project: Project, o: ExportOptions, progress=lambda i, n, m: True):
-    """Экспорт «всё или ничего»: набор собирается во временной папке рядом, и только после полного успеха заменяет прежний экспорт.
-    Отмена, ошибка или нехватка места оставляют предыдущий экспорт нетронутым. Returns a short report string."""
+def _publish_export(stage: Path, destination: Path, fmt: str):
+    """Keep simultaneous publications to the same folder from interfering."""
+    from PySide6.QtCore import QLockFile
+
+    destination = destination.resolve()
+    lock = QLockFile(str(destination / ".mlide-export.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(0):
+        raise OSError("Папка экспорта занята. Повторите после завершения другого экспорта.")
+    try:
+        _replace_export_entries(stage, destination, fmt)
+    finally:
+        lock.unlock()
+
+
+def _replace_export_entries(stage: Path, destination: Path, fmt: str):
+    """Replace the format's managed outputs, restoring previous entries on an I/O failure."""
+    entries = {path.relative_to(destination): True for path in _owned_dirs(destination, fmt)}
+    entries.update((path.relative_to(stage), False) for path in stage.iterdir() if path.is_file())
+    if fmt == "darknet":
+        entries.update((Path(name), False) for name in ("train.txt", "valid.txt", "test.txt"))
+        backup_dir = destination / "backup"
+        if not backup_dir.is_dir():
+            entries[Path("backup")] = True
+    model_init = destination / _MODEL_INIT_DIR
+    if (stage / _MODEL_INIT_DIR).is_dir():
+        _check_model_init_directory(model_init)
+        entries[Path(_MODEL_INIT_DIR)] = True
+    elif (stage / "train.py").is_file() and _owns_model_init(model_init):
+        entries[Path(_MODEL_INIT_DIR)] = True
+
+    ordered = sorted(entries)
+    for relative in ordered:
+        target = destination / relative
+        if (target.is_symlink() or target.resolve() != target
+                or (target.parent.exists() and not target.parent.is_dir())
+                or (target.exists() and not (target.is_dir() if entries[relative] else target.is_file()))):
+            raise ValueError(f"Несовместимый путь в папке экспорта: {target}")
+
+    backup = Path(tempfile.mkdtemp(prefix=".mlide-old-", dir=destination.parent))
+    previous, deployed, created = [], [], []
+    keep_backup = False
+    try:
+        for relative in ordered:
+            target = destination / relative
+            if target.exists():
+                saved = backup / relative
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                target.rename(saved)
+                previous.append((saved, target))
+        for relative in ordered:
+            staged = stage / relative
+            if not staged.exists():
+                continue
+            target = destination / relative
+            if not target.parent.is_dir():
+                target.parent.mkdir()
+                created.append(target.parent)
+            staged.rename(target)
+            deployed.append((target, staged))
+    except Exception as error:
+        problems = []
+        for source, target in [*reversed(deployed), *reversed(previous)]:
+            try:
+                source.rename(target)
+            except OSError as rollback_error:
+                problems.append(rollback_error)
+        for parent in reversed(created):
+            try:
+                parent.rmdir()
+            except OSError as rollback_error:
+                problems.append(rollback_error)
+        if problems:
+            keep_backup = True
+            raise RuntimeError(f"Не удалось полностью вернуть предыдущий экспорт. Резервная папка: {backup}") from error
+        raise
+    finally:
+        if not keep_backup:
+            shutil.rmtree(backup, ignore_errors=True)
+
+
+def export_dataset(project: Project, o: ExportOptions, progress=lambda i, n, m: True, *, cancel=None):
+    """Build the dataset beside the destination, then publish managed outputs with rollback."""
     import dataclasses
     training_source = validate_training_source(o) if o.write_train_script and o.fmt in TASK_OF else None
     real = Path(o.out_dir)
@@ -439,26 +495,14 @@ def export_dataset(project: Project, o: ExportOptions, progress=lambda i, n, m: 
     if len(str(real.resolve())) + 16 + longest > 250 and not _long_paths_enabled():
         raise ValueError("Путь к папке экспорта слишком длинный для Windows (больше 260 знаков вместе с именами файлов). "
                          "Выберите папку ближе к корню диска, например C:/dataset.")
-    tmp = real.parent / f".{real.name}.mlide_tmp"
-    shutil.rmtree(tmp, ignore_errors=True)
-    tmp.mkdir(parents=True)
+    tmp = Path(tempfile.mkdtemp(prefix=".mlide-", dir=real.resolve().parent))
     o2 = dataclasses.replace(o, out_dir=str(tmp))
     try:
         report = _export_core(project, o2, progress)
+        if cancel is not None and cancel():
+            raise Cancelled()
         o._warn = getattr(o2, "_warn", "") or (f"Размер {fixed} файлов изменился после разметки: разметка пересчитана." if fixed else "")
-        previous_model = real / _MODEL_INIT_DIR
-        if (tmp / _MODEL_INIT_DIR).is_dir():
-            _check_model_init_directory(previous_model)
-        _remove_previous(real, o.fmt)
-        if (tmp / "train.py").is_file() and _owns_model_init(previous_model):
-            shutil.rmtree(previous_model, onerror=_rm_readonly)
-        for item in sorted(tmp.iterdir()):
-            dest = real / item.name
-            if dest.is_dir() and not dest.is_symlink():
-                shutil.rmtree(dest, ignore_errors=True)
-            elif dest.exists():
-                dest.unlink()
-            shutil.move(str(item), str(dest))
+        _publish_export(tmp, real, o.fmt)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return report.replace(str(tmp), str(real))
@@ -499,7 +543,6 @@ def _export_core(project: Project, o: ExportOptions, progress=lambda i, n, m: Tr
         raise ValueError("Нечего экспортировать: нет размеченных изображений, подходящих под фильтры." if o.fmt != "ultra_cls" else
                          "Нечего экспортировать: ни одному изображению не присвоен класс (инструмент «Класс кадра»).")
 
-    _clean_previous(project, out, o.fmt)
     splits = _split_stratified(entries, o, lambda e: e.tag, progress) if o.fmt == "ultra_cls" else _split(entries, o, progress)
     total = sum(len(v) for v in splits.values())
     done = 0

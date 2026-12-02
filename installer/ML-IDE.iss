@@ -1,6 +1,6 @@
 ; Установщик ML IDE (Inno Setup 6). Сборка:  iscc installer\ML-IDE.iss   (после build_exe.bat -> dist\ML IDE\)
 #define MyAppName "ML IDE"
-#define MyAppVersion "0.8.0"
+#define MyAppVersion "0.8.1"
 #define MyAppExe "ML IDE.exe"
 
 [Setup]
@@ -20,7 +20,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequiredOverridesAllowed=dialog
 LicenseFile=..\LICENSE
-CloseApplications=yes
+CloseApplications=no
 RestartApplications=no
 Uninstallable=not IsPortableUpdate
 CreateUninstallRegKey=not IsPortableUpdate
@@ -38,6 +38,8 @@ russian.UpdatePortableError=Для обновления портативной �
 english.UpdatePortableError=To update the portable edition, select its folder containing portable.flag and run Setup in current-user mode.
 russian.UpdateProcessError=Не удалось дождаться завершения ML IDE. Закройте приложение и повторите обновление.
 english.UpdateProcessError=Setup could not wait for ML IDE to close. Close the application and retry the update.
+russian.UpdateExecutableBusy=Не удалось открыть файлы ML IDE для обновления. Закройте все экземпляры из этой папки и проверьте права на запись.
+english.UpdateExecutableBusy=Setup could not open the ML IDE files for updating. Close every instance from this folder and check your write permissions.
 
 [Registry]
 ; язык интерфейса приложения по умолчанию = язык установщика (дальше меняется в меню Вид -> Язык)
@@ -63,6 +65,9 @@ const
   WaitObject0 = 0;
   ErrorInvalidParameter = 87;
   UpdateWaitMilliseconds = 30000;
+  GenericWrite = $40000000;
+  FileShareAll = $00000007;
+  OpenExisting = 3;
 
 function OpenProcess(DesiredAccess: LongWord; InheritHandle: Boolean;
   ProcessId: LongWord): THandle;
@@ -71,6 +76,10 @@ function WaitForSingleObject(Handle: THandle; Milliseconds: LongWord): LongWord;
   external 'WaitForSingleObject@kernel32.dll stdcall';
 function CloseHandle(Handle: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+function CreateFileW(FileName: String; DesiredAccess, ShareMode: LongWord;
+  SecurityAttributes: LongWord; CreationDisposition, Flags: LongWord;
+  TemplateFile: THandle): THandle;
+  external 'CreateFileW@kernel32.dll stdcall';
 
 function IsAppUpdate: Boolean;
 begin
@@ -116,14 +125,30 @@ begin
   end;
 end;
 
+function CanReplaceExecutable(FileName: String): Boolean;
+var
+  FileHandle: THandle;
+begin
+  FileHandle := CreateFileW(FileName, GenericWrite, FileShareAll, 0, OpenExisting, 0, 0);
+  Result := FileHandle <> THandle(-1);
+  if Result then
+    CloseHandle(FileHandle);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  AppDir: String;
+  AppDir, AppExe: String;
   HasPortableFlag: Boolean;
 begin
   Result := '';
+  AppDir := AddBackslash(ExpandConstant('{app}'));
+  AppExe := AppDir + '{#MyAppExe}';
   if not (IsAppUpdate or IsPortableUpdate) then
+  begin
+    if FileExists(AppExe) and not CanReplaceExecutable(AppExe) then
+      Result := CustomMessage('UpdateExecutableBusy');
     Exit;
+  end;
 
   if IsPortableUpdate and (not IsAppUpdate or IsAdminInstallMode) then
   begin
@@ -131,9 +156,8 @@ begin
     Exit;
   end;
 
-  AppDir := AddBackslash(ExpandConstant('{app}'));
   if (ExpandConstant('{param:DIR|}') = '') or
-     not FileExists(AppDir + '{#MyAppExe}') then
+     not FileExists(AppExe) then
   begin
     Result := CustomMessage('UpdateTargetError');
     Exit;
@@ -147,5 +171,7 @@ begin
   end;
 
   if not WaitForMLIDE then
-    Result := CustomMessage('UpdateProcessError');
+    Result := CustomMessage('UpdateProcessError')
+  else if not CanReplaceExecutable(AppExe) then
+    Result := CustomMessage('UpdateExecutableBusy');
 end;

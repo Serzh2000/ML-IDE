@@ -1667,7 +1667,7 @@ class MainWindow(QMainWindow):
             self._show_unique("update", lambda: UpdateDialog(self, result=result, startup=True,
                                                              apply_update=self._apply_update))
 
-    def _apply_update(self, installer):
+    def _apply_update(self, installer, latest, asset):
         app = QApplication.instance()
         windows = [window for window in app.topLevelWidgets() if isinstance(window, MainWindow) and window.isVisible()]
         for window in windows:
@@ -1675,7 +1675,7 @@ class MainWindow(QMainWindow):
                 return
         installation_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else None
         portable = installation_dir is not None and (installation_dir / "portable.flag").is_file()
-        app._pending_update = (installer, installation_dir, portable)
+        app._pending_update = (installer, installation_dir, portable, latest, asset)
         app.quit()
 
     def gpu_help(self):
@@ -1900,7 +1900,7 @@ def install_translations(app):
 
 def selftest(out_path):
     """Проверка собранного приложения: все зависимости импортируются (запуск: ML IDE.exe --selftest файл.txt)."""
-    lines = []
+    lines = [f"ML IDE: {__version__}"]
     for name in ("PySide6", "cv2", "numpy", "PIL", "yaml", "onnxruntime"):
         try:
             m = __import__(name)

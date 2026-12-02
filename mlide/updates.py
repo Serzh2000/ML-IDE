@@ -129,17 +129,17 @@ def check(current: str, fetch=fetch_latest) -> dict:
     """{'status': 'new'|'current'|'error', 'latest': {...}, 'error': str}"""
     try:
         latest = fetch()
+        if not is_newer(current, latest["tag"]):
+            return {"status": "current", "latest": latest}
+        history = {entry["tag"]: entry["body"] for entry in _release_history(latest.get("history"))
+                   if is_newer(current, entry["tag"]) and not is_newer(latest["tag"], entry["tag"])}
+        if history:
+            if isinstance(latest.get("body"), str) and latest["body"].strip():
+                history.setdefault(latest["tag"], latest["body"].strip())
+            sections = [f"## {tag}\n\n{history[tag]}" for tag in sorted(history, key=parse_version, reverse=True)]
+            latest = {**latest, "body": "\n\n".join(sections)}
     except Exception as e:  # noqa
         return {"status": "error", "error": f"{type(e).__name__}: {e}"}
-    if not is_newer(current, latest["tag"]):
-        return {"status": "current", "latest": latest}
-    history = {entry["tag"]: entry["body"] for entry in _release_history(latest.get("history"))
-               if is_newer(current, entry["tag"]) and not is_newer(latest["tag"], entry["tag"])}
-    if history:
-        if isinstance(latest.get("body"), str) and latest["body"].strip():
-            history.setdefault(latest["tag"], latest["body"].strip())
-        sections = [f"## {tag}\n\n{history[tag]}" for tag in sorted(history, key=parse_version, reverse=True)]
-        latest = {**latest, "body": "\n\n".join(sections)}
     return {"status": "new", "latest": latest}
 
 
@@ -184,30 +184,38 @@ def _listed_asset(latest, asset):
     return None
 
 
-def verify_update(latest, asset, source, *, cancel=None) -> bool:
-    """Recheck a previously downloaded asset before launching the installer."""
+def verify_update_stream(latest, asset, file, *, cancel=None) -> bool:
+    """Verify an open installer file while its caller holds it against modification."""
     valid = _listed_asset(latest, asset)
     if valid is None:
         return False
     sha256 = hashlib.sha256()
     received = 0
     try:
-        with Path(source).open("rb") as file:
-            if os.fstat(file.fileno()).st_size != valid["size"]:
+        if os.fstat(file.fileno()).st_size != valid["size"]:
+            return False
+        while True:
+            _check_download_cancelled(cancel)
+            block = file.read(min(_CHUNK_BYTES, valid["size"] - received + 1))
+            if not block:
+                break
+            received += len(block)
+            if received > valid["size"]:
                 return False
-            while True:
-                _check_download_cancelled(cancel)
-                block = file.read(min(_CHUNK_BYTES, valid["size"] - received + 1))
-                if not block:
-                    break
-                received += len(block)
-                if received > valid["size"]:
-                    return False
-                sha256.update(block)
+            sha256.update(block)
     except OSError:
         return False
     _check_download_cancelled(cancel)
     return received == valid["size"] and f"sha256:{sha256.hexdigest()}" == valid["digest"]
+
+
+def verify_update(latest, asset, source, *, cancel=None) -> bool:
+    """Recheck a previously downloaded update on disk."""
+    try:
+        with Path(source).open("rb") as file:
+            return verify_update_stream(latest, asset, file, cancel=cancel)
+    except OSError:
+        return False
 
 
 def download_update(latest, asset, destination, *, progress=None, cancel=None, timeout=30.0, opener=None) -> Path:
@@ -238,6 +246,9 @@ def download_update(latest, asset, destination, *, progress=None, cancel=None, t
             if length is not None and str(expected_size) != str(length).strip().lstrip("0"):
                 raise ValueError("Размер загружаемого файла не соответствует выпуску.")
             _check_download_cancelled(cancel)
+            # HTTPResponse.read1 returns after an available chunk, so cancellation can be checked
+            # between receives even when a peer is slow to fill a full buffer.
+            read_chunk = getattr(response, "read1", response.read)
             with tempfile.NamedTemporaryFile(mode="wb", prefix=".mlide-update-", suffix=".part",
                                              dir=destination.parent, delete=False) as file:
                 temporary = Path(file.name)
@@ -245,7 +256,8 @@ def download_update(latest, asset, destination, *, progress=None, cancel=None, t
                     progress(0, expected_size)
                 while True:
                     _check_download_cancelled(cancel)
-                    block = response.read(min(_CHUNK_BYTES, expected_size - received + 1))
+                    block = read_chunk(min(_CHUNK_BYTES, expected_size - received + 1))
+                    _check_download_cancelled(cancel)
                     if not block:
                         break
                     received += len(block)

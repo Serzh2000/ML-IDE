@@ -10,6 +10,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -22,7 +23,7 @@ from mlide import imgio  # noqa: E402
 from mlide.augment import AugParams  # noqa: E402
 from mlide.classtools import (class_usage, merge_classes, move_class, remap_classes,  # noqa: E402
                               rename_class)
-from mlide.formats import ExportOptions, export_dataset, import_yolo_labels  # noqa: E402
+from mlide.formats import Cancelled, ExportOptions, export_dataset, import_yolo_labels  # noqa: E402
 from mlide.importers import import_coco, import_voc  # noqa: E402
 from mlide.model import Annotation, Project  # noqa: E402
 
@@ -396,6 +397,83 @@ def test_class_tools():
         raise AssertionError("chain must be rejected")
     except ValueError:
         pass
+
+
+def test_reexport_restores_previous_outputs_after_publish_failure():
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder).resolve()
+        project = build_project(root / "source", n=4)
+        out = root / "export"
+        checkpoint = root / "fixture.pt"
+        checkpoint.write_bytes(b"fixture checkpoint")
+        export_dataset(project, opts(out, "ultra_det", write_train_script=True,
+                                     model_init="checkpoint", model_path=str(checkpoint)))
+        (out / "keep.txt").write_text("unrelated", encoding="utf-8")
+        before = {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+        rename = Path.rename
+
+        def fail_new_labels(source, target):
+            if Path(target) == out / "labels" and not source.parent.name.startswith(".mlide-old-"):
+                raise PermissionError("fixture cannot publish the new labels")
+            return rename(source, target)
+
+        with patch.object(Path, "rename", fail_new_labels):
+            try:
+                export_dataset(project, opts(out, "ultra_det", write_train_script=True, seed=13))
+            except PermissionError as error:
+                assert "fixture" in str(error)
+            else:
+                raise AssertionError("Export did not surface publish failure")
+        assert {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+        assert not list(root.glob(".mlide-*"))
+
+
+def test_reexport_preserves_unmanaged_siblings_and_darknet_weights():
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        project = build_project(root / "source", n=4)
+        for fmt, paths in (("yolov7", ("train/keep.txt", "val/keep.txt")),
+                           ("darknet", ("data/keep.txt", "backup/trained.weights"))):
+            out = root / fmt
+            export_dataset(project, opts(out, fmt))
+            for relative in paths:
+                (out / relative).write_bytes(b"keep")
+            export_dataset(project, opts(out, fmt, train=1, val=0))
+            assert all((out / relative).read_bytes() == b"keep" for relative in paths)
+            stale = out / ("val/images" if fmt == "yolov7" else "valid.txt")
+            assert not stale.exists()
+
+
+def test_cancelled_or_busy_publish_keeps_previous_outputs():
+    from PySide6.QtCore import QLockFile
+
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        project = build_project(root / "source", n=4)
+        out = root / "export"
+        export_dataset(project, opts(out, "ultra_det"))
+        before = {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+        changes = opts(out, "ultra_det", train=1, val=0)
+        try:
+            export_dataset(project, changes, cancel=lambda: True)
+        except Cancelled:
+            pass
+        else:
+            raise AssertionError("Export ignored cancellation before publication")
+
+        lock = QLockFile(str(out / ".mlide-export.lock"))
+        assert lock.tryLock(0)
+        try:
+            try:
+                export_dataset(project, changes)
+            except OSError as error:
+                assert "Папка экспорта занята" in str(error)
+            else:
+                raise AssertionError("Concurrent publication to the same folder was allowed")
+            export_dataset(project, opts(root / "separate", "ultra_det"))
+        finally:
+            lock.unlock()
+        assert {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
 
 
 ALL = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
