@@ -57,7 +57,7 @@ class TrackingDataTests(unittest.TestCase):
         self.assertEqual(sequence.name, "Клип 1")
         self.assertEqual(sequence.fps, 29.97)
         self.assertEqual([frame.number for frame in sequence.frames], [1, 3, 7])
-        self.assertEqual(sequence.frames[0].image, folder / "Кадры" / "000001.PNG")
+        self.assertTrue(sequence.frames[0].image.samefile(folder / "Кадры" / "000001.PNG"))
         self.assertEqual(sequence.frames[0].labels, (TrackLabel(17, 7, (0, 0, 5, 6)),))
         self.assertEqual(sequence.frames[1].labels, ())
         self.assertEqual(sequence.frames[2].labels, (TrackLabel(17, 7, (1, 3, 11, 23)),))
@@ -120,7 +120,7 @@ class TrackingDataTests(unittest.TestCase):
         self.assertEqual(sequence.name, "Видеозадача")
         self.assertEqual(sequence.class_names, ("car", "person"))
         self.assertEqual([frame.number for frame in sequence.frames], [1, 2, 3, 4, 5, 6])
-        self.assertEqual(sequence.frames[0].image, folder / "img1" / "000000.png")
+        self.assertTrue(sequence.frames[0].image.samefile(folder / "img1" / "000000.png"))
         self.assertEqual([frame.labels for frame in sequence.frames], [
             (TrackLabel(0, 1, (0, 0, 10, 20)),), (TrackLabel(0, 1, (1, 2, 11, 22)),),
             (), (), (TrackLabel(0, 1, (4, 6, 14, 26)),), (TrackLabel(0, 1, (4, 6, 14, 26)),),
