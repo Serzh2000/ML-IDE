@@ -1609,5 +1609,6 @@
 "Графики качества": "Quality charts",
 "Разные метрики": "Different metrics",
 "Для сравнения выберите запуски с одинаковой метрикой.": "Select runs with the same metric to compare them.",
-"Папка model_init содержит ссылку на файл. Выберите другую папку экспорта.": "The model_init folder contains a file link. Choose a different export folder."
+"Папка model_init содержит ссылку на файл. Выберите другую папку экспорта.": "The model_init folder contains a file link. Choose a different export folder.",
+"Как выбрать модель…": "How to choose a model…"
 }

@@ -169,6 +169,8 @@ train small datasets on CPU, or upload the export folder to Google Colab / Kaggl
 
 ## Quick start in 10 minutes
 
+Open **Help → How to choose a model** to pick a task and see the workflow from annotation through evaluation.
+
 1. **File → Examples** → "African wildlife" → *Download and open* (≈100 MB, once).
 2. Look at the labels: images on the left, classes and objects on the right. Press **F1** to open the reference,
    or go through **Help → App tour**.

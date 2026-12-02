@@ -485,6 +485,7 @@ class MainWindow(QMainWindow):
         self.a_logs = A("Открыть папку журнала ошибок", lambda: __import__("mlide.applog", fromlist=["x"]).open_log_folder())
         self.a_kpts = A("Настроить ключевые точки…", self.configure_keypoints)
         self.a_tour = A("Тур по приложению", self.start_tour)
+        self.a_task_guide = A("Как выбрать модель…", self.show_task_guide)
         self.a_exit = A("Выход", self.close, "Ctrl+Q")
 
         # короткие подписи для кнопок панели (в меню остаются полные названия)
@@ -570,6 +571,7 @@ class MainWindow(QMainWindow):
         for code, label in (("ru", "Русский"), ("en", "English")):
             lm.addAction(label, lambda c=code: self.change_language(c))
         hm = mb.addMenu("&Справка")
+        hm.addAction(self.a_task_guide)
         hm.addAction(self.a_tour)
         hm.addAction(self.a_update)
         hm.addAction(self.a_logs)
@@ -1790,6 +1792,11 @@ class MainWindow(QMainWindow):
                                  "The interface language changes after a restart. Restart now?")
         if r == QMessageBox.Yes:
             self._restart_app()
+
+    def show_task_guide(self):
+        from .task_guide import TaskGuideDialog
+
+        self._show_unique("task-guide", lambda: TaskGuideDialog(self))
 
     def show_reference(self, start=None):
         st = start if isinstance(start, str) else None

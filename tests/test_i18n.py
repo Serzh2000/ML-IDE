@@ -107,8 +107,19 @@ def check_translations(app):
     w.show()
     w._open_path(str(tmp / "p.mlide.json"))
     app.processEvents()
+    w.a_task_guide.trigger()
+    guide = w._unique["task-guide"]
+    assert guide.isVisible()
+    assert {guide.task.itemData(i) for i in range(guide.task.count())} == {
+        "classify", "detect", "segment", "semantic", "obb", "pose", "track",
+    }
+    guide_pages = []
+    for i in range(guide.task.count()):
+        guide.task.setCurrentIndex(i)
+        guide_pages.append(guide.body.text())
+    assert all(guide_pages) and len(set(guide_pages)) == 7
     wins = {
-        "main window": w, "advisor": AdvisorDialog(pr, w), "export": ExportDialog(pr, w), "autolabel": AutoLabelDialog(pr, pr.images[0], w),
+        "main window": w, "task guide": guide, "advisor": AdvisorDialog(pr, w), "export": ExportDialog(pr, w), "autolabel": AutoLabelDialog(pr, pr.images[0], w),
         "presets": PresetDialog(pr, pr.images[0], w), "stats": StatsDialog(pr, w), "examples": ExamplesDialog(w), "import": ImportDialog(pr, w),
         "help": HelpDialog(SHORTCUTS_HTML, w), "train": TrainDialog(pr, w), "results": ResultsDialog(pr, w),
         "model export": ModelExportDialog(pr, w), "model viewer": ModelViewerDialog(w), "video": VideoDialog(w),
@@ -134,12 +145,12 @@ def check_translations(app):
             hd.lst.setCurrentRow(r)
             wins[f"help topic {r}"] = hd.view
 
-    bad = []
+    bad = [("task guide", "page", page[:90]) for page in guide_pages if CYR.search(page)]
     for name, win in wins.items():
         if hasattr(win, "toHtml") and not isinstance(win, QWidget):
             continue
         items = texts(win) if name.startswith(("main", "advisor", "export", "auto", "presets", "stats", "examples", "train", "results",
-                                              "model", "video", "duplicates", "review", "compare", "live", "gpu", "code", "tour", "keypoints")) else []
+                                              "model", "video", "duplicates", "review", "compare", "live", "gpu", "code", "tour", "keypoints", "task guide")) else []
         if name.startswith("help topic") and hasattr(win, "toPlainText") and CYR.search(win.toPlainText()):
             items = [("html", win.toPlainText())]
         for kind, t in items:
