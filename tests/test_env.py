@@ -115,7 +115,7 @@ def test_changed_file_sizes():
 
 
 def test_project_lock_and_paths():
-    d = Path(tempfile.mkdtemp())
+    d = Path(tempfile.mkdtemp()).resolve()
     pj = d / "p.mlide.json"
     pj.write_text("{}", encoding="utf-8")
     a, b = MainWindow(), MainWindow()
