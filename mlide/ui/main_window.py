@@ -464,6 +464,7 @@ class MainWindow(QMainWindow):
         self.a_ref = A("Справочник…", self.show_reference, "F1")
         self.a_adv = A("Советник по настройкам…", self.advisor, "Ctrl+H")
         self.a_train = A("Обучение модели…", self.train, "Ctrl+Shift+T")
+        self.a_track_train = A("Обучение и проверка трекера…", self.train_tracker)
         self.a_results = A("Результаты обучения…", self.results, "Ctrl+Shift+R")
         self.a_modelexp = A("Экспорт модели (ONNX, ESP32…)…", self.export_model, "Ctrl+Shift+M")
         self.a_viewer = A("Просмотр модели (как в Netron)…", self.view_model, "Ctrl+Shift+G")
@@ -510,7 +511,8 @@ class MainWindow(QMainWindow):
                        (self.a_accept, "accept"), (self.a_presets, "augment"), (self.a_stats, "stats"), (self.a_adv, "advisor"),
                        (self.a_export, "export"), (self.a_train, "train"), (self.a_results, "results"), (self.a_ref, "help"),
                        (self.a_open, "open"), (self.a_examples, "examples"), (self.a_imp, "images"), (self.a_impf, "folder"),
-                       (self.a_video, "video"), (self.a_live, "camera"), (self.a_viewer, "model"), (self.a_compare, "stats"),
+                       (self.a_video, "video"), (self.a_live, "camera"), (self.a_track_train, "train"),
+                       (self.a_viewer, "model"), (self.a_compare, "stats"),
                        (self.a_tour, "tour"), (self.a_update, "refresh"), (self.a_gpu, "info"), (self.a_dups, "copy")):
             a.setIcon(icons.icon(ico))
         grp = QActionGroup(self)
@@ -552,7 +554,8 @@ class MainWindow(QMainWindow):
             m.addSeparator() if a is None else m.addAction(a)
         m = mb.addMenu("&Инструменты")
         for a in (self.a_auto, self.a_review_model, self.a_dups, self.a_presets, self.a_stats, self.a_adv, None,
-                  self.a_train, self.a_results, self.a_compare, self.a_modelexp, self.a_viewer, self.a_viewer2, self.a_live, self.a_code, self.a_gpu):
+                  self.a_train, self.a_track_train, self.a_results, self.a_compare, self.a_modelexp, self.a_viewer,
+                  self.a_viewer2, self.a_live, self.a_code, self.a_gpu):
             m.addSeparator() if a is None else m.addAction(a)
         m = mb.addMenu("&Вид")
         for a in (self.a_fit, self.a_100, self.a_labels):
@@ -1438,6 +1441,12 @@ class MainWindow(QMainWindow):
             if QMessageBox.question(self, "Идёт обучение", "Обучение ещё идёт. Остановить его и выйти?") != QMessageBox.Yes:
                 return
             td.stop(wait=True)
+        tracker = getattr(self, "tracking_dlg", None)
+        if tracker is not None and tracker.running:
+            if QMessageBox.question(self, "Обучение и проверка трекера",
+                                    "Трекер ещё обрабатывает датасет. Остановить операцию и выйти?") != QMessageBox.Yes:
+                return
+            tracker.stop(wait=True)
         self._save_window()
         e.accept()
 
@@ -1623,6 +1632,26 @@ class MainWindow(QMainWindow):
 
     def live_test(self):
         self._show_unique("livetest", lambda: LiveTestDialog(self.project, self))
+
+    def train_tracker(self):
+        from .tracking_dialog import TrackingDialog
+
+        if getattr(self, "tracking_dlg", None) is None:
+            self.tracking_dlg = TrackingDialog(self)
+            self.tracking_dlg.open_live.connect(self._open_tracker_playback)
+        self.tracking_dlg.show()
+        self.tracking_dlg.raise_()
+        self.tracking_dlg.activateWindow()
+
+    def _open_tracker_playback(self, tracking_path, detector_path):
+        dialog = self._show_unique("livetest", lambda: LiveTestDialog(
+            self.project, self, tracking_path=tracking_path, detector_path=detector_path))
+        if dialog.runner is not None:
+            QMessageBox.information(self, "Модель трекинга", "Остановите видеотест, чтобы загрузить другой трекер.")
+            return
+        dialog.track_model.setText(tracking_path)
+        if detector_path:
+            dialog.model.setText(detector_path)
 
     def check_updates(self):
         self._show_unique("update", lambda: UpdateDialog(self))

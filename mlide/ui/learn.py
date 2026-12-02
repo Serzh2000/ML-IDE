@@ -5,6 +5,7 @@ from . import winflags
 
 import csv
 import html
+import json
 import re
 import shutil
 import sys
@@ -270,6 +271,12 @@ def diagnose_exit(code, log):
     c = code & 0xFFFFFFFF
     low = log.lower()
     why, todo = [], []
+    if "[ml ide] resume unavailable:" in low:
+        why.append("В выбранном файле нет состояния незавершённого обучения.")
+        todo.append("Выберите last.pt из прерванного запуска, в котором завершилась хотя бы одна эпоха.")
+    if "[ml ide] resume dataset missing:" in low:
+        why.append("Исходный датасет по пути из чекпоинта не найден.")
+        todo.append("Верните датасет по исходному пути, указанному в журнале, и продолжите обучение.")
     if "'val:' key missing" in log or "'train' and 'val' are required" in low:
         why.append("В data.yaml нет проверочной части (val).")
         todo.append("Сделайте экспорт заново (окно «Экспорт датасета»): новая версия всегда записывает val. "
@@ -333,9 +340,11 @@ class TrainDialog(QDialog):
         self.total_epochs = 0
         self.started_mtime = 0.0
         self._last_csv = None
+        self._resume_dir = None
 
         lay = winflags.scroll_layout(self)
-        intro = QLabel("Запускает <code>train.py</code> из папки экспорта (формат Ultralytics), рисует графики и "
+        intro = QLabel("Запускает <code>train.py</code> из папки экспорта (формат Ultralytics) или продолжает обучение из "
+                       "<code>last.pt</code>, рисует графики и "
                        "<b>объясняет простым языком</b>, что сейчас происходит и что делать. Нужны Python с пакетом "
                        "<code>ultralytics</code> (кнопка «Установить» сделает это) - желательно с видеокартой Nvidia.")
         intro.setWordWrap(True)
@@ -344,6 +353,7 @@ class TrainDialog(QDialog):
         row = QHBoxLayout()
         self._synced_dir = project.export.get("out_dir", "")
         self.folder = QLineEdit(self._synced_dir)
+        self.folder.textChanged.connect(self._folder_changed)
         b = QPushButton("Обзор…")
         b.clicked.connect(self._browse)
         row.addWidget(self.folder, 1)
@@ -369,6 +379,9 @@ class TrainDialog(QDialog):
         self.start_btn = QPushButton("Начать обучение")
         self.start_btn.setIcon(icons.icon("start"))
         self.start_btn.clicked.connect(self.start)
+        self.resume_btn = QPushButton("Продолжить из чекпоинта…")
+        self.resume_btn.setIcon(icons.icon("refresh"))
+        self.resume_btn.clicked.connect(self.resume)
         self.stop_btn = QPushButton("Остановить")
         self.stop_btn.setIcon(icons.icon("stop"))
         self.stop_btn.clicked.connect(self._stop_clicked)
@@ -376,10 +389,11 @@ class TrainDialog(QDialog):
         ob = QPushButton("Открыть папку результатов")
         ob.clicked.connect(self.open_results)
         self.status = QLabel("")
-        for _b in (self.start_btn, self.stop_btn, ob):
+        for _b in (self.start_btn, self.resume_btn, self.stop_btn, ob):
             _b.setAutoDefault(False)
             _b.setMinimumWidth(_b.sizeHint().width() + 12)
         row.addWidget(self.start_btn)
+        row.addWidget(self.resume_btn)
         row.addWidget(self.stop_btn)
         row.addWidget(ob)
         row.addWidget(self.status, 1)
@@ -417,7 +431,8 @@ class TrainDialog(QDialog):
         self.folder.setToolTip("<p>Папка, в которую вы экспортировали датасет: в ней лежат train.py, data.yaml и появится runs/.</p>")
         self.py.setToolTip("<p>Путь к python.exe, в котором установлен ultralytics. Если пакета нет - нажмите «Установить ultralytics».</p>")
         self.start_btn.setToolTip("<p>Запустить train.py. Окно можно закрыть: обучение продолжится в фоне.</p>")
-        self.stop_btn.setToolTip("<p>Остановить обучение. Лучшая версия модели к этому моменту уже сохранена в weights/best.pt.</p>")
+        self.resume_btn.setToolTip("<p>Выберите last.pt из прерванного запуска. Исходный датасет и число эпох берутся из чекпоинта.</p>")
+        self.stop_btn.setToolTip("<p>Остановить обучение. Уже завершённые эпохи сохраняются в weights/last.pt.</p>")
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
         self.timer.start(2000)
@@ -436,7 +451,14 @@ class TrainDialog(QDialog):
     def _dir(self) -> Path:
         return Path(self.folder.text().strip())
 
+    def _folder_changed(self):
+        if not self.running:
+            self._resume_dir = None
+            self._last_csv = None
+
     def _browse(self):
+        if self.running:
+            return
         d = QFileDialog.getExistingDirectory(self, "Папка экспорта", self.folder.text())
         if d:
             self.folder.setText(d)
@@ -528,6 +550,7 @@ class TrainDialog(QDialog):
         th.start()
         self.status.setText(text)
         self.start_btn.setEnabled(False)                  # нельзя нажать «Начать» повторно, пока идёт проверка
+        self.resume_btn.setEnabled(False)
         loop = QEventLoop()
         tm = QTimer()
         tm.timeout.connect(lambda: loop.quit() if not th.is_alive() else None)
@@ -535,6 +558,7 @@ class TrainDialog(QDialog):
         loop.exec()
         tm.stop()
         self.start_btn.setEnabled(True)
+        self.resume_btn.setEnabled(True)
         self.status.setText("")
         return res.get("v", default)
 
@@ -593,40 +617,75 @@ class TrainDialog(QDialog):
                 if box.clickedButton() is not go:
                     return
             self._gpu_checked = True                        # предупреждаем один раз за сеанс окна
+        self._launch(py, d, ["-u", "train.py"])
+
+    def resume(self):
+        if self.running:
+            return
+        py = self.py.text().strip()
+        if not py:
+            QMessageBox.warning(self, "Обучение", "Укажите путь к Python.")
+            return
+        previous = self._resume_dir
+        if previous is None and self._last_csv is not None:
+            previous = self._last_csv.parent
+        initial = previous / "weights" / "last.pt" if previous else self._dir()
+        selected, _ = QFileDialog.getOpenFileName(self, "Выберите last.pt из прерванного запуска", str(initial),
+                                                  "Чекпоинт PyTorch (*.pt)")
+        if not selected:
+            return
+        checkpoint = Path(selected).resolve()
+        if not checkpoint.is_file() or checkpoint.suffix.lower() != ".pt":
+            QMessageBox.warning(self, "Обучение", "Укажите существующий чекпоинт .pt.")
+            return
+        run_dir = checkpoint.parent.parent if checkpoint.parent.name.lower() == "weights" else checkpoint.parent
+        directory = next((p for p in (run_dir, *run_dir.parents) if (p / "train.py").is_file()), run_dir)
+        self.total_epochs = 0
+        self._launch(py, directory, ["-u", str(paths.resource("assets/train_resume.py")), str(checkpoint)],
+                     resume_dir=run_dir)
+
+    def _launch(self, py, directory, args, resume_dir=None):
+        scan = getattr(self, "_scan_th", None)
+        if scan is not None:
+            scan.cancelled = True
+            self._scan_th = None
+        self._poll_again = None
+        self._resume_dir = resume_dir
         self._stopped = False
         self._tail = ""
         self._head: list[str] = []
         self._cr_open = False
-        self.proc = QProcess(self)
-        self.proc.setWorkingDirectory(str(d))
+        proc = self.proc = QProcess(self)
+        proc.setWorkingDirectory(str(directory))
         env = paths.child_qenv()
         env.insert("PYTHONIOENCODING", "utf-8")
         env.insert("PYTHONUNBUFFERED", "1")
-        self.proc.setProcessEnvironment(env)
-        self.proc.setProcessChannelMode(QProcess.MergedChannels)
-        self.proc.readyReadStandardOutput.connect(self._on_out)
-        self.proc.finished.connect(self._on_finished)
-        self.proc.errorOccurred.connect(self._on_error)
+        proc.setProcessEnvironment(env)
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._on_out)
+        proc.finished.connect(self._on_finished)
+        proc.errorOccurred.connect(self._on_error)
         import time
         self.started_mtime = time.time()
         self.log.clear()
         self.c_loss.set_data([], {})
         self.c_map.set_data([], {})
         self.start_btn.setEnabled(False)
+        self.resume_btn.setEnabled(False)
+        self.folder.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.status.setText("идёт обучение…")
         self.explain.setHtml(cards_html(K.explain_training(K.parse_rows([]), self.total_epochs)))
         # last: a failed start reports through errorOccurred synchronously, from inside start()
         with paths.child_launch():           # без каталога DLL приложения (иначе Python падает с 0xC0000005)
-            self.proc.start(py, ["-u", "train.py"])
-            self.proc.waitForStarted(8000)
+            proc.start(py, args)
+            proc.waitForStarted(8000)
 
     def _stop_clicked(self):
         if not self.running:
             return
-        if QMessageBox.question(self, "Остановить обучение?", "Обучение будет прервано. Уже сохранённые эпохи останутся в папке runs "
-                                "(weights/last.pt и best.pt). Продолжить позже можно вручную: model = YOLO('runs/.../weights/last.pt'); "
-                                "model.train(resume=True). Остановить?") == QMessageBox.Yes:
+        if QMessageBox.question(self, "Остановить обучение?", "Обучение будет прервано. Уже сохранённые эпохи останутся "
+                                "в папке запуска (weights/last.pt и best.pt). Остановить?") == QMessageBox.Yes:
             self.stop()
 
     def stop(self, wait=False):
@@ -643,7 +702,7 @@ class TrainDialog(QDialog):
             except Exception:
                 pass
         self.proc.kill()
-        self._append("--- остановлено пользователем (лучшая версия уже сохранена в weights/best.pt) ---")
+        self._append("--- остановлено пользователем ---")
         if wait:
             self.proc.waitForFinished(5000)
 
@@ -651,11 +710,16 @@ class TrainDialog(QDialog):
         if err != QProcess.FailedToStart:           # other errors are followed by `finished`
             return
         self.start_btn.setEnabled(True)
+        self.resume_btn.setEnabled(True)
+        self.folder.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.status.setText("не запущено")
         msg = f"{PROC_ERRORS[err]}: {self.py.text().strip()}"
         self._append(f"--- {msg} ---")
         self.explain.setHtml(cards_html([("warn", "Обучение не запустилось", html.escape(msg))]))
+        if self.proc is not None:
+            self.proc.deleteLater()
+            self.proc = None
 
     def _on_out(self):
         text = textio.decode_stream(self.proc, self.proc.readAllStandardOutput())
@@ -672,6 +736,14 @@ class TrainDialog(QDialog):
             ln, sep = parts[i].rstrip(), parts[i + 1]
             i += 2
             if not ln.strip():
+                continue
+            if getattr(self, "_resume_dir", None) is not None and ln.startswith("[ML IDE] resume run: "):
+                try:
+                    info = json.loads(ln.removeprefix("[ML IDE] resume run: "))
+                    self._resume_dir = Path(info["directory"])
+                    self.total_epochs = int(info["epochs"])
+                except (KeyError, TypeError, ValueError):
+                    pass
                 continue
             if getattr(self, "_cr_open", False):
                 self._replace_last(ln)
@@ -695,6 +767,8 @@ class TrainDialog(QDialog):
 
     def _on_finished(self, code, _status):
         self.start_btn.setEnabled(True)
+        self.resume_btn.setEnabled(True)
+        self.folder.setEnabled(True)
         self.stop_btn.setEnabled(False)
         if self.proc is not None:
             try:
@@ -711,8 +785,8 @@ class TrainDialog(QDialog):
         if stopped:
             self.status.setText("остановлено пользователем")
             extra = [("info", "Остановлено пользователем",
-                      "Уже сохранённые эпохи лежат в runs/.../weights (last.pt и best.pt). Продолжить можно вручную: "
-                      "<code>YOLO('runs/.../weights/last.pt').train(resume=True)</code>.")]
+                      "После первой сохранённой эпохи можно продолжить обучение. Нажмите «Продолжить из чекпоинта…» "
+                      "и выберите <code>weights/last.pt</code> из папки запуска.")]
         elif export_failed:
             self.status.setText("обучение завершено, экспорт ONNX не удался")
             extra = [export_failed_card(log)]
@@ -734,6 +808,10 @@ class TrainDialog(QDialog):
         extra = list(extra or [])
         if finished is None:
             finished = not self.running                  # старый завершённый запуск не «растёт» - процесса нет
+        if self._resume_dir is not None:
+            csv_path = self._resume_dir / "results.csv"
+            self._poll_apply(csv_path if csv_path.is_file() else None, finished, extra)
+            return
         txt = self.folder.text().strip()
         if not txt or not (Path(txt) / "runs").is_dir():          # нечего сканировать - без потока
             self._poll_apply(None, finished, extra)
@@ -760,11 +838,13 @@ class TrainDialog(QDialog):
             self.poll(force=True, finished=again[0], extra=again[1])
 
     def _poll_apply(self, csvp, finished, extra):
-        if not csvp or (self.running and csvp.stat().st_mtime < self.started_mtime - 5):
+        if not csvp:
             if extra:                                    # старый результат, ждём новый (но итоговые карточки показываем)
                 self.explain.setHtml(cards_html(extra))
             return
         try:
+            if self.running and self._resume_dir is None and csvp.stat().st_mtime < self.started_mtime - 5:
+                return
             with open(csvp, encoding="utf-8", newline="") as f:
                 rows = list(csv.DictReader(f))
         except Exception:
@@ -772,12 +852,13 @@ class TrainDialog(QDialog):
                 self.explain.setHtml(cards_html(extra))
             return
         S = K.parse_rows(rows)
+        self._last_csv = csvp
         self.c_loss.set_data(S["epoch"], {"tbox": S["tbox"], "vbox": S["vbox"]})
         fill_quality_chart(self.c_map, S)
         self.explain.setHtml(cards_html(extra + list(K.explain_training(S, self.total_epochs, finished=finished))))
 
     def open_results(self):
-        d = self._dir() / "runs"
+        d = self._resume_dir or self._dir() / "runs"
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(d if d.exists() else self._dir())))
 
     def closeEvent(self, e):

@@ -197,6 +197,12 @@ class OnnxYolo:
             self.size = ms or (_round32(imgsz), _round32(imgsz))
         self.imgsz = self.size[0]
         self.task = (meta.get("task") or "").lower() or None
+        self.end2end = meta.get("end2end", "").strip().lower() == "true"
+        try:
+            args = ast.literal_eval(meta.get("args", "{}"))
+        except (SyntaxError, TypeError, ValueError):
+            args = {}
+        self.nms_in_graph = isinstance(args, dict) and args.get("nms") is True
         self.names = _parse_names(meta)
         try:
             o0s = self.sess.get_outputs()[0].shape
@@ -262,13 +268,6 @@ class OnnxYolo:
             return [d]
         o = np.asarray(outs[0])
         o = o[0] if o.ndim == 3 else o
-        if kind == "e2e":
-            m = o[:, 4] >= conf
-            res = []
-            for row in o[m]:
-                x1, y1, x2, y2 = row[:4]
-                res.append(self._mk(int(row[5]), float(row[4]), ((x1 - left) / r, (y1 - top) / r, (x2 - left) / r, (y2 - top) / r), W, H))
-            return res
         extra = 0
         protos = None
         if kind == "seg":
@@ -279,14 +278,21 @@ class OnnxYolo:
             extra = ks[0] * ks[1]
         elif kind == "obb":
             extra = 1
-        if kind in ("seg", "pose", "obb") and o.ndim == 2 and o.shape[0] <= 1000 and o.shape[1] == 6 + extra \
-                and not (self.names and o.shape[1] == 4 + len(self.names) + extra):
-            # end-to-end (v26) seg/pose/obb: строки (x1,y1,x2,y2,conf,cls,...) - не наш формат; раньше разбирался бы как обычный и давал мусор
-            raise RuntimeError("Модель экспортирована в end-to-end формате (seg/pose/obb без NMS), он не поддерживается. "
-                               "Экспортируйте с параметром end2end=False или используйте .pt.")
+        chan = (4 + len(self.names) + extra) if self.names else None
+        widths = (6, 7) if kind in ("det", "e2e") else (6 + extra,)
+        row_shape = o.ndim == 2 and o.shape[1] in widths
+        # Exported postprocessing may omit end2end metadata. A raw prediction
+        # axis takes precedence for non-detection models when ambiguous.
+        unambiguous_rows = row_shape and o.shape[0] <= 1000 and chan not in o.shape
+        if self.end2end or self.nms_in_graph or kind == "e2e" or unambiguous_rows:
+            if not row_shape:
+                raise RuntimeError(f"Unsupported end-to-end ONNX prediction shape: {o.shape}")
+            # Embedded NMS can pad unused rows with zeros.
+            valid = (o[:, 4] >= conf) & (o[:, 4] > 0)
+            return [self._decode_object(kind, int(row[5]), float(row[4]), row[:4], row[6:],
+                                        protos, (left, top, r), (W, H)) for row in o[valid]]
         # какая ось - «каналы» (4 + классы + дополнительные), а какая - «якоря»: по известному числу каналов, иначе по меньшей оси
         # (правило «меньшая ось» одно подводит при очень малом входе и многих классах: якорей меньше, чем каналов)
-        chan = (4 + len(self.names) + extra) if self.names else None
         transposed = True
         if chan is not None and o.shape[0] == chan and o.shape[1] != chan:
             o = o.T
@@ -323,24 +329,39 @@ class OnnxYolo:
         keep = np.array(keep).reshape(-1).astype(int)
         res = []
         for k in keep[:300]:
-            x1, y1, x2, y2 = cx[k] - bw[k] / 2, cy[k] - bh[k] / 2, cx[k] + bw[k] / 2, cy[k] + bh[k] / 2
-            box = ((x1 - left) / r, (y1 - top) / r, (x2 - left) / r, (y2 - top) / r)
-            d = self._mk(int(cid[k]), float(cf[k]), box, W, H)
-            if kind == "seg":
-                d.poly = self._mask_poly(o[k, 4 + nc:4 + nc + extra], protos, (x1, y1, x2, y2), (left, top, r), (W, H), sh, sw)
-            elif kind == "pose":
-                n_k, dim = self.kpt_shape or (17, 3)
-                kp = o[k, 4 + nc:4 + nc + extra].reshape(n_k, dim)
-                d.kps = [[float(np.clip((x - left) / r, 0, W)), float(np.clip((y - top) / r, 0, H)),
-                          (2 if (dim < 3 or v >= 0.5) else 0)] for x, y, *rest in kp for v in [rest[0] if rest else 1.0]]
-            elif kind == "obb":
-                pts = cv2.boxPoints(((float(cx[k]), float(cy[k])), (float(bw[k]), float(bh[k])), float(np.degrees(o[k, 4 + nc]))))
-                d.poly = [[float(np.clip((x - left) / r, 0, W)), float(np.clip((y - top) / r, 0, H))] for x, y in pts]
-                d.obb = True
-                xs, ys = [q[0] for q in d.poly], [q[1] for q in d.poly]
-                d.box = (min(xs), min(ys), max(xs), max(ys))                # охватывающая рамка повёрнутой (для сравнения и показа)
-            res.append(d)
+            x, y, w, h = cx[k], cy[k], bw[k], bh[k]
+            coords = (x, y, w, h) if kind == "obb" else (x - w / 2, y - h / 2, x + w / 2, y + h / 2)
+            res.append(self._decode_object(kind, int(cid[k]), float(cf[k]), coords, o[k, 4 + nc:4 + nc + extra],
+                                           protos, (left, top, r), (W, H)))
         return res
+
+    def _decode_object(self, kind, cls, score, coords, extra, protos, letterbox, image_size):
+        """Convert network-space coordinates and task extras to one detection."""
+        left, top, ratio = letterbox
+        width, height = image_size
+        if kind == "obb":
+            x, y, w, h = map(float, coords)
+            pts = cv2.boxPoints(((x, y), (w, h), float(np.degrees(extra[0]))))
+            poly = [[float(np.clip((x - left) / ratio, 0, width)),
+                     float(np.clip((y - top) / ratio, 0, height))] for x, y in pts]
+            xs, ys = zip(*poly)
+            detection = self._mk(cls, score, (min(xs), min(ys), max(xs), max(ys)), width, height)
+            detection.poly = poly
+            detection.obb = True
+            return detection
+
+        x1, y1, x2, y2 = coords
+        box = ((x1 - left) / ratio, (y1 - top) / ratio, (x2 - left) / ratio, (y2 - top) / ratio)
+        detection = self._mk(cls, score, box, width, height)
+        if kind == "seg":
+            detection.poly = self._mask_poly(extra, protos, coords, letterbox, image_size, *self.size)
+        elif kind == "pose":
+            points, dim = self.kpt_shape or (17, 3)
+            detection.kps = [[float(np.clip((x - left) / ratio, 0, width)),
+                              float(np.clip((y - top) / ratio, 0, height)),
+                              2 if dim < 3 or visibility[0] >= 0.5 else 0]
+                             for x, y, *visibility in extra.reshape(points, dim)]
+        return detection
 
     def _mk(self, c, s, box, W, H):
         x1, y1, x2, y2 = box

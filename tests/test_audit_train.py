@@ -6,6 +6,9 @@ os.environ.setdefault("MLIDE_SETTINGS_FILE", os.path.join(_tf.mkdtemp(prefix="ml
 import sys
 import tempfile
 from pathlib import Path
+from runpy import run_path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -96,6 +99,72 @@ def test_find_csv_empty_folder():
     QDialog.__init__(dlg)
     dlg.folder = QLineEdit("")
     assert dlg._find_csv() is None
+
+
+def test_resume_dialog_uses_selected_run():
+    from mlide.model import Project
+
+    dlg = learn.TrainDialog(Project())
+    dlg.py.setText(sys.executable)
+    with tempfile.TemporaryDirectory() as folder:
+        export = Path(folder)
+        (export / "train.py").touch()
+        run = export / "runs" / "resume test"
+        checkpoint = run / "weights" / "last.pt"
+        checkpoint.parent.mkdir(parents=True)
+        checkpoint.touch()
+        with patch.object(learn.QFileDialog, "getOpenFileName", return_value=(str(checkpoint), "")):
+            dlg._launch = Mock()
+            dlg.resume()
+        command = dlg._launch.call_args
+        assert command.args[:2] == (sys.executable, export.resolve())
+        assert command.args[2][0] == "-u"
+        assert Path(command.args[2][1]).name == "train_resume.py"
+        assert command.args[2][2] == str(checkpoint.resolve())
+        assert command.kwargs["resume_dir"] == run.resolve()
+
+        dlg._resume_dir = run
+        dlg._tail, dlg._head, dlg._cr_open = "", [], False
+        actual = export / "runs" / "actual"
+        import json
+        dlg._feed_log("[ML IDE] resume run: " + json.dumps({"directory": str(actual), "epochs": 4}) + "\n")
+        assert dlg._resume_dir == actual and dlg.total_epochs == 4
+        dlg._poll_apply = Mock()
+        actual.mkdir()
+        (actual / "results.csv").touch()
+        dlg.poll(force=True)
+        assert dlg._poll_apply.call_args.args[0] == actual / "results.csv"
+    dlg.close()
+
+
+def test_resume_worker_restores_checkpoint():
+    with tempfile.TemporaryDirectory() as folder:
+        directory = Path(folder)
+        checkpoint = directory / "last.pt"
+        data = directory / "data.yaml"
+        data.touch()
+        model = Mock()
+        model.ckpt = {"epoch": 1, "optimizer": {}, "train_args": {"epochs": 3, "data": str(data)}}
+        implementation = run_path(str(Path(__file__).resolve().parents[1] / "assets" / "train_resume.py"))
+        with patch.dict(sys.modules, {"ultralytics": SimpleNamespace(YOLO=Mock(return_value=model))}):
+            with patch("builtins.print") as output:
+                model.train.side_effect = lambda **_: model.add_callback.call_args.args[1](
+                    SimpleNamespace(save_dir=directory, epochs=3))
+                assert implementation["main"](str(checkpoint)) == 0
+                assert output.call_args.args[0].startswith("[ML IDE] resume run: ")
+                model.train.assert_called_once_with(resume=True)
+                model.export.assert_called_once_with(format="onnx")
+
+                model.train.reset_mock()
+                data.unlink()
+                assert implementation["main"](str(checkpoint)) == 2
+                assert output.call_args.args[0].startswith("[ML IDE] resume dataset missing:")
+                model.train.assert_not_called()
+
+                model.ckpt["optimizer"] = None
+                assert implementation["main"](str(checkpoint)) == 2
+                assert output.call_args.args[0].startswith("[ML IDE] resume unavailable:")
+                model.train.assert_not_called()
 
 
 if __name__ == "__main__":

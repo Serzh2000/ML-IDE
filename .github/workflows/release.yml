@@ -24,9 +24,12 @@ jobs:
           PYTHONIOENCODING: utf-8
           QT_QPA_PLATFORM: offscreen
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python tests/test_annimport_core.py
           python tests/test_formats.py
           python tests/test_startup.py
+          python tests/test_tracking_workflow.py
+          python tests/test_dataset_eval.py
       - name: Build exe
         shell: cmd
         run: |
@@ -37,9 +40,9 @@ jobs:
       - name: Self-test of the built exe
         shell: pwsh
         run: |
-          Start-Process -FilePath "dist/ML IDE/ML IDE.exe" -ArgumentList "--selftest","st.txt" -Wait
+          $app = Start-Process -FilePath "dist/ML IDE/ML IDE.exe" -ArgumentList "--selftest","st.txt" -WindowStyle Hidden -Wait -PassThru
           Get-Content st.txt
-          if (Select-String -Path st.txt -Pattern "FAIL") { throw "selftest failed" }
+          if ($app.ExitCode -ne 0 -or (Select-String -Path st.txt -Pattern "FAIL")) { throw "selftest failed" }
       - name: Portable zip
         shell: pwsh
         run: |
@@ -55,6 +58,7 @@ jobs:
       - name: Installer (Inno Setup)
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
           & $iscc installer\ML-IDE.iss
@@ -63,4 +67,5 @@ jobs:
           files: |
             ML-IDE-*-portable.zip
             dist/ML-IDE-*-setup.exe
+          fail_on_unmatched_files: true
           generate_release_notes: true

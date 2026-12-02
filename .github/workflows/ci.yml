@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements.txt onnx==1.23.2
       - name: Format / importer round-trip tests
         env:
           PYTHONIOENCODING: utf-8
@@ -26,6 +26,22 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
         run: python tests/test_tools.py
+      - name: Object tracking tests
+        env:
+          PYTHONIOENCODING: utf-8
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tests/test_tracking.py
+          python tests/test_tracking_data.py
+          python tests/test_tracking_metrics.py
+          python tests/test_tracking_live.py
+          python tests/test_tracking_workflow.py
+      - name: Annotated project evaluation
+        env:
+          PYTHONIOENCODING: utf-8
+          QT_QPA_PLATFORM: offscreen
+        run: python tests/test_dataset_eval.py
       - name: Portable mode and language test
         env:
           PYTHONIOENCODING: utf-8
@@ -51,6 +67,7 @@ jobs:
           PYTHONIOENCODING: utf-8
           QT_QPA_PLATFORM: offscreen
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python tests/test_env.py
           python tests/test_tasks.py
           python tests/test_audit_cam.py
@@ -69,6 +86,7 @@ jobs:
           PYTHONIOENCODING: utf-8
           QT_QPA_PLATFORM: offscreen
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python tests/test_annimport_core.py
           python tests/test_annimport_json.py
           python tests/test_annimport_xmltxt.py

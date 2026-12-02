@@ -5,15 +5,16 @@ import re
 import shutil
 import subprocess
 import sys
+from threading import Thread
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, QThread, QUrl, Signal
+from PySide6.QtCore import QProcess, QProcessEnvironment, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QTabWidget,
                                QTextBrowser, QVBoxLayout, QWidget)
 
 from .. import paths, textio
 
-from .learn import BgFunc, cards_html
+from .learn import cards_html
 
 
 _GPU_CACHE: dict | None = None
@@ -107,6 +108,8 @@ class GpuHelpDialog(QDialog):
         row.addWidget(site)
         row.addWidget(close)
         lay.addLayout(row)
+        self._probe_timer = QTimer(self)
+        self._probe_timer.timeout.connect(self._gpu_ready)
         self._fill()
 
     def _install(self):
@@ -182,13 +185,18 @@ class GpuHelpDialog(QDialog):
             self.proc.waitForFinished(2000)
         super().reject()
 
+    def _gpu_ready(self):
+        if cached_gpu() is not None:
+            self._probe_timer.stop()
+            self._fill()
+
     def _fill(self):
         g = cached_gpu()
         if g is None:                                  # nvidia-smi - в фоне, окно не зависает
             self.view.setHtml(cards_html([("info", "Проверяю видеокарту…", "Запрашиваю nvidia-smi, это займёт секунду.")]))
-            self._probe = BgFunc(detect_gpu)           # без родителя: поток доживает сам, даже если окно уже закрыто
-            self._probe.result.connect(lambda _g: self._fill())
-            self._probe.start()
+            # The probe only updates the cache. It never keeps Qt widgets or a QThread alive.
+            Thread(target=detect_gpu, daemon=True).start()
+            self._probe_timer.start(100)
             return
         cards = []
         if g.get("found"):

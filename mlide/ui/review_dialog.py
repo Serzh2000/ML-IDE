@@ -1,16 +1,18 @@
 """Проверка разметки обученной моделью: поиск возможных ошибок и «что размечать дальше»."""
 from __future__ import annotations
 
-from . import winflags
-
+from copy import deepcopy
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-                               QMessageBox, QProgressBar, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout)
+                               QMessageBox, QProgressBar, QPushButton, QTableWidget, QTableWidgetItem, QWidget)
 
-from .. import autolabel, imgio
-from .dialogs import add_tips
+from .. import autolabel, dataset_eval, imgio
+from ..formats import TASK_OF
+from ..i18n import T
+from . import winflags
+from .dialogs import _guess_format, add_tips
 
 
 def _iou(a, b):
@@ -70,17 +72,29 @@ def analyze_tag(tag, preds, names, conf_hi=0.5):
 class _Worker(QThread):
     progress = Signal(int, int)
     row = Signal(str, float, str)         # путь изображения, оценка, описание
+    evaluation = Signal(object, int)
     done = Signal()
     failed = Signal(str)
 
-    def __init__(self, project, model_path, mode, conf, imgsz=640):
+    def __init__(self, project, model_path, mode, conf, imgsz=640, *, task="detect", iou=0.5):
         super().__init__()
         self.model_path, self.mode, self.conf, self.imgsz = model_path, mode, conf, imgsz
+        self.task, self.iou = task, iou
         self._cancel = False
         # снимок данных делаем здесь, в потоке интерфейса: пока идёт проверка, пользователь может править проект
         self.names = list(project.class_names())
         self.todo = []
         for e in project.images:
+            if mode == 2:
+                if task == "classify":
+                    if e.tag is not None and 0 <= e.tag < len(self.names):
+                        self.todo.append((str(e.path), [], e.tag))
+                else:
+                    actual = dataset_eval.annotations_for_task(e.anns, task)
+                    background = e.reviewed and e.tag is None and all(a.suggested for a in e.anns)
+                    if actual or background:
+                        self.todo.append((str(e.path), deepcopy(actual), None))
+                continue
             real = [(a.cls, a.bbox()) for a in e.anns if not a.suggested]
             tag = getattr(e, "tag", None)
             if mode == 0 and real:
@@ -93,15 +107,56 @@ class _Worker(QThread):
     def cancel(self):
         self._cancel = True
 
+    def _evaluate(self, model):
+        dataset_eval.check_model_task(model, self.task)
+        mapping = dataset_eval.class_mapping(getattr(model, "names", None), self.names)
+        result = dataset_eval.EvaluationCounts()
+        skipped = 0
+        for index, (path, annotations, tag) in enumerate(self.todo, 1):
+            if self._cancel:
+                return
+            self.progress.emit(index, len(self.todo))
+            try:
+                image = imgio.imread(path)
+            except (OSError, ValueError):
+                skipped += 1
+                continue
+            preds = model.predict(image, 0 if self.task == "classify" else self.conf, 0.45)
+            counts = dataset_eval.evaluate_frame(self.task, annotations, tag, preds, mapping=mapping,
+                                                 num_classes=len(self.names), iou_threshold=self.iou)
+            result += counts
+            if self.task == "classify":
+                if not counts.matches:
+                    self.row.emit(path, 1.0, T("Неверный класс кадра"))
+            else:
+                bad_points = counts.keypoints - counts.correct_keypoints
+                score = counts.false_positives + counts.false_negatives + bad_points
+                if score:
+                    details = [f"FP {counts.false_positives}", f"FN {counts.false_negatives}"]
+                    if bad_points:
+                        details.append(f"{T('Неточные точки')}: {bad_points}")
+                    self.row.emit(path, score, ", ".join(details))
+        self.evaluation.emit(result, skipped)
+
     def run(self):
+        if self.mode == 2 and not self.todo:
+            self.failed.emit(T("В проекте нет проверочных изображений для выбранной задачи."))
+            return
         try:
-            model = autolabel.load_model(self.model_path, self.imgsz)
+            model = autolabel.load_model(self.model_path, self.imgsz, cancel=lambda: self._cancel)
+        except autolabel.Cancelled:
+            self.done.emit()
+            return
         except Exception as e:  # noqa
             self.failed.emit(f"Не удалось загрузить модель: {e}")
             return
         names = self.names
         todo = self.todo
         try:
+            if self.mode == 2:
+                self._evaluate(model)
+                self.done.emit()
+                return
             for k, (path, gt, tag) in enumerate(todo):
                 if self._cancel:
                     break
@@ -158,7 +213,8 @@ class ReviewDialog(QDialog):
         lay.addLayout(row)
         row = QHBoxLayout()
         self.mode = QComboBox()
-        self.mode.addItems(["Найти ошибки в моей разметке", "Что размечать дальше (неуверенные кадры)"])
+        self.mode.addItems(["Найти ошибки в моей разметке", "Что размечать дальше (неуверенные кадры)",
+                            "Оценить модель на размеченных изображениях проекта"])
         self.conf = QDoubleSpinBox()
         self.conf.setRange(0.05, 0.95)
         self.conf.setSingleStep(0.05)
@@ -172,11 +228,39 @@ class ReviewDialog(QDialog):
         row.addWidget(self.conf)
         row.addWidget(self.go)
         lay.addLayout(row)
+        self.eval_options = QWidget()
+        options = QHBoxLayout(self.eval_options)
+        options.setContentsMargins(0, 0, 0, 0)
+        self.task = QComboBox()
+        for name, value in (("Детекция", "detect"), ("Сегментация", "segment"), ("Повёрнутые рамки", "obb"),
+                            ("Ключевые точки", "pose"), ("Классификация", "classify")):
+            self.task.addItem(name, value)
+        self.task.setCurrentIndex(self.task.findData(TASK_OF[_guess_format(project)]))
+        self.iou = QDoubleSpinBox()
+        self.iou.setRange(0.05, 1.0)
+        self.iou.setSingleStep(0.05)
+        self.iou.setValue(0.50)
+        options.addWidget(QLabel("Задача"))
+        options.addWidget(self.task)
+        options.addWidget(QLabel("Порог IoU"))
+        options.addWidget(self.iou)
+        options.addStretch()
+        lay.addWidget(self.eval_options)
+        self.eval_note = QLabel("Для оценки на новых данных откройте отдельный проект с проверочной разметкой. "
+                                "Подсказки авторазметки исключаются. Имена классов модели и проекта должны совпадать.")
+        self.eval_note.setWordWrap(True)
+        lay.addWidget(self.eval_note)
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.task.currentIndexChanged.connect(self._mode_changed)
         self.bar = QProgressBar()
         self.bar.setVisible(False)
         lay.addWidget(self.bar)
         self.status = QLabel("")
+        self.status.setTextFormat(Qt.PlainText)
         lay.addWidget(self.status)
+        self.metrics = QLabel("")
+        self.metrics.setWordWrap(True)
+        lay.addWidget(self.metrics)
         self.table = QTableWidget(0, 3)
         self.table.setHorizontalHeaderLabels(["Изображение", "Подозрительность", "Что заметила модель"])
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -187,6 +271,7 @@ class ReviewDialog(QDialog):
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.cellDoubleClicked.connect(self._open)
         lay.addWidget(self.table, 1)
+        self._mode_changed()
         lay.addWidget(QLabel("<span style='color:#8b92a1'>Двойной щелчок по строке открывает изображение в главном окне. "
                              "Окно можно оставить открытым и переключаться между кадрами.</span>"))
         add_tips(self, {
@@ -201,23 +286,71 @@ class ReviewDialog(QDialog):
         if p:
             self.path.setText(p)
 
+    def _mode_changed(self):
+        evaluation = self.mode.currentIndex() == 2
+        self.eval_options.setVisible(evaluation)
+        self.eval_note.setVisible(evaluation)
+        classification = evaluation and self.task.currentData() == "classify"
+        self.conf.setEnabled(not classification)
+        self.iou.setEnabled(not classification)
+        self.table.setHorizontalHeaderLabels(["Изображение", "Ошибки", "Что заметила модель"] if evaluation else
+                                             ["Изображение", "Подозрительность", "Что заметила модель"])
+
     def _run(self):
         mp = self.path.text().strip()
-        if not Path(mp).exists():
+        if not Path(mp).is_file():
             QMessageBox.warning(self, "Проверка разметки", "Укажите файл модели (.onnx или .pt).")
             return
         self.project.export["auto_model"] = mp
         self.table.setRowCount(0)
         self.go.setEnabled(False)
+        self.mode.setEnabled(False)
+        self.task.setEnabled(False)
+        self.conf.setEnabled(False)
+        self.iou.setEnabled(False)
+        self.metrics.clear()
+        self.status.clear()
         self.bar.setVisible(True)
         self.bar.setRange(0, 0)
-        self.worker = _Worker(self.project, mp, self.mode.currentIndex(), self.conf.value())
+        mode, task = self.mode.currentIndex(), self.task.currentData()
+        self.worker = _Worker(self.project, mp, mode, self.conf.value(), imgsz=224 if mode == 2 and task == "classify" else 640,
+                              task=task, iou=self.iou.value())
         self.worker.progress.connect(lambda d, t: (self.bar.setRange(0, t), self.bar.setValue(d)))
         self.worker.row.connect(self._row)
+        self.worker.evaluation.connect(self._metrics)
         self.worker.done.connect(self._done)
-        self.worker.failed.connect(lambda m: (self.status.setText(f"<span style='color:#ff6b6b'>{m}</span>"), self.go.setEnabled(True),
-                                              self.bar.setVisible(False)))
+        self.worker.failed.connect(self._failed)
         self.worker.start()
+
+    def _metrics(self, counts, skipped):
+        def percent(value, total):
+            return f"{value / total:.1%}" if total else "—"
+
+        lines = [f"{T('Изображений оценено')}: {counts.images}"]
+        if skipped:
+            lines[0] += f". {T('Не удалось прочитать')}: {skipped}"
+        if self.worker.task == "classify":
+            lines.append(f"Top-1 accuracy: {percent(counts.matches, counts.images)} ({counts.matches}/{counts.images})")
+        else:
+            lines.append(f"Precision: {percent(counts.matches, counts.predictions)} · Recall: {percent(counts.matches, counts.labels)} · "
+                         f"{T('Средний IoU')}: {percent(counts.overlap_sum, counts.matches)}")
+            lines.append(f"TP: {counts.matches} · FP: {counts.false_positives} · FN: {counts.false_negatives} · "
+                         f"{T('Уверенность')} ≥ {self.worker.conf:.2f} · IoU ≥ {self.worker.iou:.2f}")
+            if self.worker.task == "pose":
+                lines.append(f"PCK@0.2: {percent(counts.correct_keypoints, counts.keypoints)} "
+                             f"({T('точки в сопоставленных объектах, 20% длинной стороны рамки')})")
+        self.metrics.setText("\n".join(lines))
+
+    def _finish(self):
+        self.go.setEnabled(True)
+        self.mode.setEnabled(True)
+        self.task.setEnabled(True)
+        self.bar.setVisible(False)
+        self._mode_changed()
+
+    def _failed(self, message):
+        self.status.setText(message)
+        self._finish()
 
     def _row(self, i, score, text):
         r = self.table.rowCount()
@@ -245,11 +378,10 @@ class ReviewDialog(QDialog):
             self.table.setItem(r, 0, it0)
             self.table.setItem(r, 1, QTableWidgetItem(sc))
             self.table.setItem(r, 2, QTableWidgetItem(txt))
-        self.go.setEnabled(True)
-        self.bar.setVisible(False)
+        self._finish()
         shown = min(len(rows), 2000)
         self.status.setText((f"Найдено кадров для просмотра: {len(rows)}" + (f" (показаны первые {shown})." if len(rows) > shown else "."))
-                            if rows else "Подозрительных кадров не найдено")
+                            if rows else "" if self.worker.mode == 2 else "Подозрительных кадров не найдено")
 
     def _open(self, row, _c):
         p = self.table.item(row, 0).data(Qt.UserRole)

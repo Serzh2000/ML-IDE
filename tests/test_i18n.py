@@ -22,6 +22,7 @@ from mlide.model import Annotation, Project
 i18n.set_language("en")
 assert i18n.lang() == "en" and i18n.load_table(), "словарь перевода не найден (assets/i18n_en.json)"
 
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (QApplication, QComboBox, QLabel, QListWidget, QMenu, QTabWidget, QTableWidget, QTextEdit,
                                QTreeWidget, QWidget, QAbstractButton, QGroupBox, QLineEdit)
@@ -40,6 +41,7 @@ from mlide.ui.model_export import ModelExportDialog
 from mlide.ui.model_viewer import ModelViewerDialog
 from mlide.ui.results import ResultsDialog
 from mlide.ui.review_dialog import ReviewDialog
+from mlide.ui.tracking_dialog import TrackingDialog
 from mlide.ui.video_dialog import VideoDialog
 
 CYR = re.compile(r"[А-Яа-яЁё]")
@@ -80,6 +82,14 @@ def texts(root):
 
 def main():
     app = QApplication([])
+    try:
+        check_translations(app)
+    finally:
+        app.closeAllWindows()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def check_translations(app):
     from mlide.ui.style import apply_dark
     apply_dark(app)
     tmp = Path(tempfile.mkdtemp(prefix="mlide_i18n_"))
@@ -103,7 +113,8 @@ def main():
         "help": HelpDialog(SHORTCUTS_HTML, w), "train": TrainDialog(pr, w), "results": ResultsDialog(pr, w),
         "model export": ModelExportDialog(pr, w), "model viewer": ModelViewerDialog(w), "video": VideoDialog(w),
         "duplicates": DedupeDialog(pr, w), "review": ReviewDialog(pr, w), "compare": CompareDialog(pr, w),
-        "live test": LiveTestDialog(pr, w), "gpu": GpuHelpDialog(w), "keypoints": KeypointsDialog(pr, w), "code": CodeSnippetsDialog("best.onnx", ["thing"], 640, w),
+        "live test": LiveTestDialog(pr, w), "train tracker": TrackingDialog(w),
+        "gpu": GpuHelpDialog(w), "keypoints": KeypointsDialog(pr, w), "code": CodeSnippetsDialog("best.onnx", ["thing"], 640, w),
     }
     # логика не должна зависеть от языка: пресеты ищутся по скрытому ключу, а не по отображаемому тексту
     assert wins["export"].preset.currentData() == "Средняя (по умолчанию YOLO)", wins["export"].preset.currentData()

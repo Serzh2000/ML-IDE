@@ -175,12 +175,31 @@ train small datasets on CPU, or upload the export folder to Google Colab / Kaggl
 3. **Advisor** (`Ctrl+H`) — shows whether there is enough data and suggests settings.
 4. **Export** (`Ctrl+E`) → format *YOLO Detection* → the **"Pick settings"** button → *Export*.
 5. **Training** (`Ctrl+Shift+T`) → *Install ultralytics* (if needed) → *Start training*. The charts and explanations
-   update on their own.
+   update on their own. After an interruption, choose **Resume from checkpoint** and open `weights/last.pt`.
 6. **Results** (`Ctrl+Shift+R`) → metrics, confusion matrix, **"Model check"** on your own photo.
 7. Improvement loop: load the resulting `best.onnx` into **Auto-annotate**, label the remaining photos with the model,
    fix the mistakes (`Y` — accept suggestions) and retrain.
 
 > Your own labels: **Import folder** → create classes → draw boxes (`W`) or polygons (`P`).
+
+## Train and evaluate an object tracker
+
+1. Prepare at least two different annotated videos, one subfolder per video. For **MOTChallenge**, put the numbered
+   frames in `img1/` and the annotations with persistent object IDs in `gt/gt.txt`. For **CVAT Video**, extract an archive
+   containing `annotations.xml` and numbered frames starting at `images/frame_000000.png`. Use axis-aligned boxes and
+   keep the class order identical across CVAT videos.
+2. Open **Tools → Train and evaluate a tracker**. Select the dataset folder and a `.json` output path, then click **Start**.
+   ML IDE holds out whole video sequences and learns to link boxes based on motion, geometry and appearance. Training needs
+   repeated observations of the same object and observations of different objects of the same class in nearby frames.
+3. Check IDF1, MOTA, ID switches, missed boxes and false positives. Leave the detector field blank to evaluate on annotated
+   boxes, or provide an `.onnx` or `.pt` detector to evaluate the full pipeline. If class IDs differ, enter `dataset:YOLO`
+   pairs such as `1:0` for the person class in MOT and COCO YOLO. Use **Evaluate a saved tracker** for a separate run on
+   new videos. Metrics use IoU ≥ 0.5 against the imported annotations. For comparison with the MOTChallenge leaderboard,
+   use its official evaluation protocol and preprocessing.
+4. Click **Open video test** and choose a detector and source. ML IDE shows IDs, trails and FPS on video or camera input.
+   For a video file, set an output MP4 path to save every annotated frame without audio.
+
+Tracker training runs on the CPU. Train the detector separately using **Model training** or load an existing one.
 
 ## Data quality and click-to-label
 
@@ -192,6 +211,9 @@ train small datasets on CPU, or upload the export folder to Google Colab / Kaggl
   neighbouring frames of one video out of both train and val (otherwise metrics look better than they are).
 - **Tools → Check annotations with a model** - the model finds likely mistakes (missed object, wrong class, loose box) or tells you
   **which frames to label next** (where it is unsure).
+- In the same window, **Evaluate model on annotated project images** runs a `.onnx` or `.pt` model on the labeled set.
+  Detection, segmentation and oriented boxes report precision, recall and mean IoU at the selected threshold.
+  Pose also reports PCK for matched objects. Classification reports top-1 accuracy.
 - **File → Import annotations (any format)...** (`Ctrl+Shift+L`); right-click a class to rename, merge or move it.
 - **Tools → Compare training runs** and **Test the model on video and camera** (with frames-per-second measurement).
 
@@ -199,6 +221,7 @@ train small datasets on CPU, or upload the export folder to Google Colab / Kaggl
 
 **Tools → Model export** (`Ctrl+Shift+M`) turns `best.pt` into a format for your device. For each format
 it shows where it is used and suggests the right settings (FP16, INT8, dynamic size).
+The built-in ONNX prediction viewer also supports YOLO26 segmentation, pose and oriented-box outputs.
 
 | Format | Where it is used |
 |---|---|
