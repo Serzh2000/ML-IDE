@@ -61,7 +61,7 @@ _GUIDES = {
         "track": (
             "Трекер связывает рамки одного объекта между кадрами и присваивает ему постоянный ID. Для запуска на видео рамки даёт отдельный детектор.",
             "Подготовьте не менее двух размеченных видеопоследовательностей. Используйте MOTChallenge (img1/ и gt/gt.txt) или CVAT Video (annotations.xml и изображения кадров). Сохраняйте ID объекта между кадрами и добавьте разные объекты одного класса в близких кадрах.",
-            "Откройте «Инструменты → Обучение и проверка трекера», укажите папку и выходной .json. Программа разделит данные по целым видео и обучит трекер на CPU.",
+            "Для ML IDE откройте «Инструменты → Обучение и проверка трекера», укажите папку и выходной .json. Программа разделит данные по целым видео и обучит трекер на CPU. Встроенный ByteTrack можно запустить сразу с готовым детектором.",
             "Смотрите IDF1, MOTA и смены ID. Для проверки всей связки укажите детектор .pt или .onnx. Кнопка «Открыть видеотест» покажет ID и траектории на видео или камере.",
         ),
     },
@@ -105,7 +105,7 @@ _GUIDES = {
         "track": (
             "A tracker links an object's boxes across video frames and gives it a persistent ID. When testing on video, a separate detector provides the boxes.",
             "Prepare at least two annotated video sequences in MOTChallenge (img1/ and gt/gt.txt) or CVAT Video (annotations.xml and frame images). Keep object IDs consistent across frames and include distinct objects of the same class.",
-            "Open Tools → Train and evaluate a tracker, select a dataset folder and an output .json. The app splits complete videos and trains the tracker on the CPU.",
+            "For ML IDE, open Tools → Train and evaluate a tracker, select a dataset folder and an output .json. The app splits complete videos and trains the tracker on the CPU. You can run the built-in ByteTrack right away with an existing detector.",
             "Check IDF1, MOTA and ID switches. Add a .pt or .onnx detector to evaluate the full pipeline. Open the live test to see IDs and trajectories on video or a camera feed.",
         ),
     },

@@ -1,18 +1,22 @@
 """Вспомогательные окна: помощь с видеокартой (CUDA) и примеры кода для запуска обученной модели."""
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
 import sys
+from html import escape
+from pathlib import Path
 from threading import Thread
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QProcess, QProcessEnvironment, QStandardPaths, QThread, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication
-from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QTabWidget,
-                               QTextBrowser, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+                               QProgressBar, QPushButton, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
 
-from .. import paths, textio
+from .. import __version__, paths, textio, updates
+from ..i18n import T, lang
 
 from .learn import cards_html
 
@@ -333,56 +337,193 @@ def torch_cuda_plan(driver_cuda: str, probe=probe_index) -> dict:
 # --------------------------------------------------------------------------- проверка обновлений
 class _UpdateWorker(QThread):
     done = Signal(dict)
+    progress = Signal(float)
+
+    def __init__(self, latest=None, asset=None, destination=None):
+        super().__init__(QGuiApplication.instance())
+        self.latest, self.asset, self.destination = latest, asset, destination
+
+    def start(self):
+        QGuiApplication.instance().aboutToQuit.connect(self.shutdown)
+        self.finished.connect(self.deleteLater)
+        super().start()
+
+    def shutdown(self):
+        self.requestInterruption()
+        self.wait()
 
     def run(self):
-        from .. import __version__, updates
-        self.done.emit(updates.check(__version__))
+        if self.destination is None:
+            self.done.emit(updates.check(__version__))
+            return
+        try:
+            updates.download_update(self.latest, self.asset, self.destination,
+                                    progress=lambda done, total: self.progress.emit(done / total),
+                                    cancel=self.isInterruptionRequested, timeout=8)
+        except Exception as error:
+            result = {"status": "cancelled"} if self.isInterruptionRequested() else {"status": "error", "error": str(error)}
+        else:
+            result = {"status": "saved", "path": self.destination}
+        self.done.emit(result)
+
+
+def start_update_check(on_result):
+    worker = _UpdateWorker()
+    worker.done.connect(on_result)
+    worker.start()
+    return worker
+
+
+def launch_update_installer(installer, installation_dir, portable):
+    if sys.platform != "win32":
+        raise OSError(T("Установщик обновления доступен для Windows."))
+    args = []
+    if installation_dir is not None:
+        language = "russian" if lang() == "ru" else "english"
+        args = ["/MLIDE_UPDATE=1", "/SILENT", "/SP-", "/NORESTART", f"/LANG={language}",
+                f"/MLIDE_PID={os.getpid()}", f"/DIR={installation_dir}"]
+        if portable:
+            args += ["/MLIDE_PORTABLE_UPDATE=1", "/CURRENTUSER"]
+    from os import startfile
+    reset_key = "PYINSTALLER_RESET_ENVIRONMENT"
+    previous = os.environ.get(reset_key)
+    os.environ[reset_key] = "1"
+    try:
+        with paths.child_launch():
+            startfile(str(installer), "open", subprocess.list2cmdline(args), str(installer.parent))
+    finally:
+        if previous is None:
+            os.environ.pop(reset_key, None)
+        else:
+            os.environ[reset_key] = previous
+
+
+def _update_destination():
+    cache = QStandardPaths.writableLocation(QStandardPaths.CacheLocation)
+    root = paths.portable_root() or (Path(cache) if cache else Path.home() / ".mlide")
+    folder = root / "updates"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / "ML IDE Update.exe"
 
 
 class UpdateDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, result=None, startup=False, apply_update=None):
         super().__init__(parent)
-        from .. import __version__
         self.setWindowTitle("Проверка обновлений")
-        self.resize(560, 360)
+        self.resize(620, 420)
         self.url = ""
+        self.worker = self.download_worker = None
+        self.latest = self.asset = self.saved_path = None
+        self.apply_update = apply_update
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel(f"Установленная версия: <b>{__version__}</b>. Проверка выполняется только по этой кнопке: "
-                             "программа делает один обычный запрос к GitHub и ничего о вас не отправляет."))
-        lay.itemAt(0).widget().setWordWrap(True)
+        lay.addWidget(QLabel(T("Установленная версия: <b>") + f"{__version__}</b>"))
         self.view = QTextBrowser()
-        self.view.setHtml("<p>Проверяю…</p>")
+        self.view.setPlainText(T("Проверяю обновления…"))
         lay.addWidget(self.view, 1)
+        self.progress = QProgressBar()
+        self.progress.hide()
+        lay.addWidget(self.progress)
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.PlainText)
+        self.status.setWordWrap(True)
+        self.status.hide()
+        lay.addWidget(self.status)
         row = QHBoxLayout()
-        row.addStretch(1)
         self.open_btn = QPushButton("Открыть страницу релиза")
         self.open_btn.setEnabled(False)
         self.open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self.url)))
-        close = QPushButton("Закрыть")
-        close.clicked.connect(self.accept)
         row.addWidget(self.open_btn)
+        row.addStretch(1)
+        self.download_btn = QPushButton("Скачать обновление")
+        self.download_btn.setProperty("primary", True)
+        self.download_btn.hide()
+        self.download_btn.clicked.connect(self._download_or_open)
+        row.addWidget(self.download_btn)
+        close = QPushButton("Позже" if startup else "Закрыть")
+        close.clicked.connect(self.reject)
         row.addWidget(close)
         lay.addLayout(row)
-        self.worker = _UpdateWorker()
-        self.worker.done.connect(self._done)
-        self.worker.start()
+        if result is None:
+            self.worker = start_update_check(self._done)
+        else:
+            self._done(result)
 
     def _done(self, r):
+        self.worker = None
         if r["status"] == "error":
-            self.view.setHtml(cards_html([("warn", "Не удалось проверить", f"Нет связи с GitHub или он не ответил.<br><code>{r['error']}</code>")]))
+            self.view.setHtml(cards_html([("warn", T("Не удалось проверить"),
+                                          T("Нет связи с GitHub или он не ответил.") + f"<br><code>{escape(r['error'])}</code>")]))
             return
         lt = r["latest"]
-        self.url = lt["url"]
+        tag = lt["tag"]
+        self.url = f"https://github.com/{updates.REPO}/releases/tag/{tag}" if re.fullmatch(r"v[0-9]+(?:\.[0-9]+)+", tag) else updates.PAGE
         self.open_btn.setEnabled(True)
-        notes = re.sub(r"<[^>]+>", "", lt["body"] or "").strip().replace("\n", "<br>")[:1500]
-        if r["status"] == "new":
-            assets = "<br>".join(f"{a['name']} ({a['size'] / 1048576:.0f} МБ)" for a in lt["assets"])
-            self.view.setHtml(cards_html([("ok", f"Доступна новая версия {lt['tag']}", (assets + "<br><br>" if assets else "") + notes),
-                                          ("info", "Как обновиться", "Скачайте установщик или архив на странице релиза и установите поверх: проекты и настройки сохранятся.")]))
+        if r["status"] == "current":
+            self.view.setHtml(cards_html([("ok", T("У вас последняя версия"),
+                                           T("Последний релиз на GitHub: ") + escape(tag) + ".")]))
+            return
+        self.latest = lt
+        self.asset = updates.select_asset(lt)
+        self.download_btn.setVisible(self.asset is not None)
+        notes = re.sub(r"\[([^\]\n]+)\]\(https?://[^)\n]+\)", r"\1", lt["body"].strip()[:5000])
+        notes = re.sub(r"(?m)^#{1,6}\s+", "", notes).replace("**", "").replace("`", "")
+        detail = (f"{escape(self.asset['name'])} ({self.asset['size'] / 1048576:.0f} {T('МБ')})"
+                  if self.asset else T("Загрузка доступна на странице релиза."))
+        self.view.setHtml(cards_html([("ok", T("Доступна новая версия ") + escape(tag), detail),
+                                      ("info", T("Что нового"), escape(notes).replace("\n", "<br>") or T("См. страницу релиза."))]))
+
+    def _download_or_open(self):
+        if self.download_worker is not None:
+            self.download_worker.requestInterruption()
+            self.download_btn.setEnabled(False)
+            return
+        if self.saved_path is not None:
+            self._open_saved_update()
+            return
+        try:
+            destination = _update_destination()
+        except OSError as error:
+            self.status.setText(T("Не удалось скачать обновление.") + " " + str(error))
+            self.status.show()
+            return
+        self.progress.setValue(0)
+        self.progress.show()
+        self.status.setText(T("Скачиваю обновление…"))
+        self.status.show()
+        self.download_btn.setText(T("Отменить загрузку"))
+        worker = self.download_worker = _UpdateWorker(self.latest, self.asset, destination)
+        worker.progress.connect(self._download_progress)
+        worker.done.connect(self._download_done)
+        worker.start()
+
+    def _download_progress(self, fraction):
+        self.progress.setValue(round(fraction * 100))
+
+    def _download_done(self, result):
+        self.download_worker = None
+        self.download_btn.setEnabled(True)
+        self.progress.hide()
+        if result["status"] == "saved":
+            self.saved_path = result["path"]
+            self.download_btn.setText(T("Установить обновление"))
+            self.status.setText(T("Файл скачан и проверен.") + " " +
+                                T("ML IDE закроется и запустится снова после обновления."))
         else:
-            self.view.setHtml(cards_html([("ok", "У вас последняя версия", f"Последний релиз на GitHub: {lt['tag']}.")]))
+            self.download_btn.setText(T("Скачать обновление"))
+            self.status.setText(T("Загрузка отменена.") if result["status"] == "cancelled" else
+                                T("Не удалось скачать обновление.") + " " + T(result["error"]))
+
+    def _open_saved_update(self):
+        if not updates.verify_update(self.latest, self.asset, self.saved_path):
+            self.saved_path = None
+            self.download_btn.setText(T("Скачать обновление"))
+            self.status.setText(T("Скачанный файл изменён или удалён. Скачайте его снова."))
+            return
+        if self.apply_update is not None:
+            self.apply_update(self.saved_path)
 
     def reject(self):
-        if self.worker.isRunning():
-            self.worker.wait(3000)
+        for worker in (self.worker, self.download_worker):
+            if worker is not None:
+                worker.requestInterruption()
         super().reject()

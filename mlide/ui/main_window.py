@@ -27,7 +27,7 @@ from .examples_dialog import ExamplesDialog
 from .sam_download import ensure_sam
 from .compare_dialog import CompareDialog
 from .dedupe_dialog import DedupeDialog
-from .help_dialogs import CodeSnippetsDialog, GpuHelpDialog, UpdateDialog
+from .help_dialogs import CodeSnippetsDialog, GpuHelpDialog, UpdateDialog, launch_update_installer, start_update_check
 from .live_test import LiveTestDialog
 from .review_dialog import ReviewDialog
 from .video_dialog import VideoDialog
@@ -1645,18 +1645,38 @@ class MainWindow(QMainWindow):
         self.tracking_dlg.raise_()
         self.tracking_dlg.activateWindow()
 
-    def _open_tracker_playback(self, tracking_path, detector_path):
+    def _open_tracker_playback(self, tracking_path, detector_path, tracker_engine="mlide"):
         dialog = self._show_unique("livetest", lambda: LiveTestDialog(
-            self.project, self, tracking_path=tracking_path, detector_path=detector_path))
+            self.project, self, tracking_path=tracking_path, detector_path=detector_path, tracker_engine=tracker_engine))
         if dialog.runner is not None:
             QMessageBox.information(self, "Модель трекинга", "Остановите видеотест, чтобы загрузить другой трекер.")
             return
-        dialog.track_model.setText(tracking_path)
+        dialog.set_tracker(tracker_engine, tracking_path)
         if detector_path:
             dialog.model.setText(detector_path)
 
     def check_updates(self):
-        self._show_unique("update", lambda: UpdateDialog(self))
+        self._show_unique("update", lambda: UpdateDialog(self, apply_update=self._apply_update))
+
+    def _check_updates_on_startup(self):
+        if self.isVisible() and "update" not in getattr(self, "_unique", {}):
+            start_update_check(self._startup_update_result)
+
+    def _startup_update_result(self, result):
+        if result["status"] == "new" and self.isVisible() and "update" not in getattr(self, "_unique", {}):
+            self._show_unique("update", lambda: UpdateDialog(self, result=result, startup=True,
+                                                             apply_update=self._apply_update))
+
+    def _apply_update(self, installer):
+        app = QApplication.instance()
+        windows = [window for window in app.topLevelWidgets() if isinstance(window, MainWindow) and window.isVisible()]
+        for window in windows:
+            if not window.close():
+                return
+        installation_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else None
+        portable = installation_dir is not None and (installation_dir / "portable.flag").is_file()
+        app._pending_update = (installer, installation_dir, portable)
+        app.quit()
 
     def gpu_help(self):
         self._show_unique("gpu", lambda: GpuHelpDialog(self))
@@ -1897,6 +1917,12 @@ def selftest(out_path):
         lines.append(f"annotation import parsers: {n_parsers}" + ("" if n_parsers >= 12 else " FAIL"))
         from .. import netron_view
         lines.append(f"netron assets: {netron_view.available()}" + ("" if netron_view.available() else " FAIL"))
+        from ..bytetrack import ByteTracker
+        tracker = ByteTracker()
+        box = (0, 0, 20, 40)
+        initial = tracker.update(None, [autolabel.Detection(0, 0.9, box)])
+        recovered = tracker.update(None, [autolabel.Detection(0, 0.2, box)])
+        lines.append("ByteTrack: " + ("OK" if initial == recovered == [1] else "FAIL association"))
         from .. import i18n
         lines.append(f"i18n dictionary entries: {len(i18n.load_table())}")
         if len(i18n.load_table()) < 500:
@@ -2057,4 +2083,15 @@ def run(argv):
         w._open_path(argv[0])
     if os.environ.get("MLIDE_EXIT_AFTER_MS"):                  # для проверки запуска (тесты, CI): окно открывается и закрывается само
         QTimer.singleShot(int(os.environ["MLIDE_EXIT_AFTER_MS"]), app.quit)
-    return app.exec()
+    else:
+        QTimer.singleShot(1500, w, w._check_updates_on_startup)
+    code = app.exec()
+    pending_update = getattr(app, "_pending_update", None)
+    if pending_update is not None:
+        try:
+            launch_update_installer(*pending_update)
+        except OSError as error:
+            QMessageBox.critical(None, i18n.T("Проверка обновлений"),
+                                 i18n.T("Не удалось запустить обновление.") + "\n" + str(error))
+            return 1
+    return code

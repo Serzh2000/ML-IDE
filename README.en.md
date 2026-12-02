@@ -52,7 +52,7 @@ a ready-made `train.py`, the right dataset format and augmentation presets are c
 | **Reliability** | project backup (.bak) and recovery, finding moved files, annotation snapshots, recent projects, fast list for tens of thousands of images |
 | **Language and theme** | interface in **Russian and English**, **dark and light** theme, one vector icon set (View → Language / Theme) |
 | **Tasks** | **detection**, **segmentation**, **rotated boxes (OBB)**, **keypoints (pose)**, **image classification** - with YOLO export |
-| **Updates and GPU** | new-version check on GitHub (only on a button press), PyTorch with CUDA installed for your graphics card |
+| **Updates and GPU** | startup checks for GitHub releases, release notes and update downloads, and PyTorch installation with CUDA |
 | **Examples and tour** | a catalog of 130 learning datasets (no registration, with search and filters) and an interactive tour of the interface |
 
 ## Screenshots
@@ -215,10 +215,11 @@ images** to see mIoU, pixel accuracy and per-class IoU.
    repeated observations of the same object and observations of different objects of the same class in nearby frames.
 3. Check IDF1, MOTA, ID switches, missed boxes and false positives. Leave the detector field blank to evaluate on annotated
    boxes, or provide an `.onnx` or `.pt` detector to evaluate the full pipeline. If class IDs differ, enter `dataset:YOLO`
-   pairs such as `1:0` for the person class in MOT and COCO YOLO. Use **Evaluate a saved tracker** for a separate run on
-   new videos. Metrics use IoU ≥ 0.5 against the imported annotations. For comparison with the MOTChallenge leaderboard,
+   pairs such as `1:0` for the person class in MOT and COCO YOLO. Use **Evaluate a tracker** for a separate run on
+   new videos by selecting **ML IDE**. Select the built-in **ByteTrack** to evaluate it on the same sequences without a tracker file.
+   Metrics use IoU ≥ 0.5 against the imported annotations. For comparison with the MOTChallenge leaderboard,
    use its official evaluation protocol and preprocessing.
-4. Click **Open video test** and choose a detector and source. ML IDE shows IDs, trails and FPS on video or camera input.
+4. Click **Open video test** and choose a tracker, detector and source. ML IDE shows IDs, trails and FPS on video or camera input.
    For a video file, set an output MP4 path to save every annotated frame without audio.
 
 Tracker training runs on the CPU. Train the detector separately using **Model training** or load an existing one.
@@ -388,4 +389,6 @@ run `train.py` in Google Colab / Kaggle.
 **Low mAP, what to do?** Open **Reference → "What to do if quality is low"** and "Training results" — the breakdown
 will tell you whether it is overfitting, lack of data or labeling problems.
 
-**Is internet required?** No for annotating, training and viewing results. The program connects to the internet only when you ask it to, and only to GitHub, Hugging Face and download.pytorch.org: downloading learning datasets and the catalog update, the SAM click-to-label model (about 43 MB), the update check (a single request), installing `ultralytics` / PyTorch with CUDA (several GB) and the pretrained weights on the first training. No statistics are sent and no personal data is included in requests.
+**How do I update?** ML IDE checks for a stable GitHub release in the background on startup. When a newer version is available, it shows the release notes and a **Download update** button. You can also use **Help → Check for updates…**. After size and SHA-256 verification, select **Install update**. ML IDE closes its windows normally and reopens after installation. The portable version updates in its existing folder and keeps `data/`.
+
+**Is internet required?** Annotation, training and viewing results work offline with local models and data. The app connects to GitHub to check for releases. On request it downloads updates, learning datasets and the catalog, MobileSAM, PyTorch with CUDA and pretrained weights. The app sends no usage statistics.

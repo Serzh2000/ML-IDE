@@ -1,6 +1,6 @@
 ; Установщик ML IDE (Inno Setup 6). Сборка:  iscc installer\ML-IDE.iss   (после build_exe.bat -> dist\ML IDE\)
 #define MyAppName "ML IDE"
-#define MyAppVersion "0.7.0"
+#define MyAppVersion "0.8.0"
 #define MyAppExe "ML IDE.exe"
 
 [Setup]
@@ -22,6 +22,8 @@ PrivilegesRequiredOverridesAllowed=dialog
 LicenseFile=..\LICENSE
 CloseApplications=yes
 RestartApplications=no
+Uninstallable=not IsPortableUpdate
+CreateUninstallRegKey=not IsPortableUpdate
 
 [Languages]
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
@@ -30,20 +32,120 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [CustomMessages]
 russian.AppLang=ru
 english.AppLang=en
+russian.UpdateTargetError=Папка обновления должна содержать существующую программу ML IDE.
+english.UpdateTargetError=The update folder must contain an existing ML IDE application.
+russian.UpdatePortableError=Для обновления портативной версии укажите её папку с файлом portable.flag и запустите установщик в режиме текущего пользователя.
+english.UpdatePortableError=To update the portable edition, select its folder containing portable.flag and run Setup in current-user mode.
+russian.UpdateProcessError=Не удалось дождаться завершения ML IDE. Закройте приложение и повторите обновление.
+english.UpdateProcessError=Setup could not wait for ML IDE to close. Close the application and retry the update.
 
 [Registry]
 ; язык интерфейса приложения по умолчанию = язык установщика (дальше меняется в меню Вид -> Язык)
-Root: HKCU; Subkey: "Software\MLIDE\MLIDE"; ValueType: string; ValueName: "lang"; ValueData: "{cm:AppLang}"; Flags: createvalueifdoesntexist uninsdeletekey
+Root: HKCU; Subkey: "Software\MLIDE\MLIDE"; ValueType: string; ValueName: "lang"; ValueData: "{cm:AppLang}"; Flags: createvalueifdoesntexist uninsdeletekey; Check: not IsPortableUpdate
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked; Check: not IsPortableUpdate
 
 [Files]
-Source: "..\dist\ML IDE\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "..\dist\ML IDE\*"; DestDir: "{app}"; Excludes: "\portable.flag,\data,\data\*"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; Tasks: desktopicon
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; Check: not IsPortableUpdate
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; Tasks: desktopicon; Check: not IsPortableUpdate
 
 [Run]
-Filename: "{app}\{#MyAppExe}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExe}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent; Check: not IsAppUpdate
+Filename: "{app}\{#MyAppExe}"; Flags: nowait runasoriginaluser; Check: ShouldRestartAfterUpdate
+
+[Code]
+const
+  ProcessSynchronize = $00100000;
+  WaitObject0 = 0;
+  ErrorInvalidParameter = 87;
+  UpdateWaitMilliseconds = 30000;
+
+function OpenProcess(DesiredAccess: LongWord; InheritHandle: Boolean;
+  ProcessId: LongWord): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Milliseconds: LongWord): LongWord;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function IsAppUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:MLIDE_UPDATE|0}') = '1';
+end;
+
+function IsPortableUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:MLIDE_PORTABLE_UPDATE|0}') = '1';
+end;
+
+function ShouldRestartAfterUpdate: Boolean;
+begin
+  Result := IsAppUpdate and (ExpandConstant('{param:MLIDE_RESTART|1}') <> '0');
+end;
+
+function WaitForMLIDE: Boolean;
+var
+  ProcessIdText: String;
+  ProcessId: Integer;
+  ProcessHandle: THandle;
+begin
+  ProcessIdText := ExpandConstant('{param:MLIDE_PID|}');
+  Result := ProcessIdText = '';
+  if Result then
+    Exit;
+
+  ProcessId := StrToIntDef(ProcessIdText, 0);
+  if ProcessId <= 0 then
+    Exit;
+
+  ProcessHandle := OpenProcess(ProcessSynchronize, False, ProcessId);
+  if ProcessHandle = 0 then
+  begin
+    { A process that already exited no longer has a PID to open. }
+    Result := DLLGetLastError = ErrorInvalidParameter;
+    Exit;
+  end;
+  try
+    Result := WaitForSingleObject(ProcessHandle, UpdateWaitMilliseconds) = WaitObject0;
+  finally
+    CloseHandle(ProcessHandle);
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  AppDir: String;
+  HasPortableFlag: Boolean;
+begin
+  Result := '';
+  if not (IsAppUpdate or IsPortableUpdate) then
+    Exit;
+
+  if IsPortableUpdate and (not IsAppUpdate or IsAdminInstallMode) then
+  begin
+    Result := CustomMessage('UpdatePortableError');
+    Exit;
+  end;
+
+  AppDir := AddBackslash(ExpandConstant('{app}'));
+  if (ExpandConstant('{param:DIR|}') = '') or
+     not FileExists(AppDir + '{#MyAppExe}') then
+  begin
+    Result := CustomMessage('UpdateTargetError');
+    Exit;
+  end;
+
+  HasPortableFlag := FileExists(AppDir + 'portable.flag');
+  if IsPortableUpdate <> HasPortableFlag then
+  begin
+    Result := CustomMessage('UpdatePortableError');
+    Exit;
+  end;
+
+  if not WaitForMLIDE then
+    Result := CustomMessage('UpdateProcessError');
+end;

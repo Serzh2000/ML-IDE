@@ -15,6 +15,7 @@ from .tracking_metrics import TrackingMetrics, TrackingScorer
 class TrackingEvaluation:
     mode: str
     sequences: tuple[tuple[str, TrackingMetrics], ...]
+    engine: str = "mlide"
 
     @property
     def total(self):
@@ -54,6 +55,19 @@ def predict_tracking_boxes(model, image, confidence, iou):
     return boxes
 
 
+def create_tracker(engine, model=None, *, confidence=0.35):
+    """Create a fresh tracker for one sequence."""
+    if engine == "mlide":
+        if model is None:
+            raise ValueError("Укажите файл обученного трекера (.json).")
+        return OnlineTracker(model)
+    if engine == "bytetrack":
+        from .bytetrack import ByteTracker
+
+        return ByteTracker(high_threshold=confidence, low_threshold=min(0.10, confidence))
+    raise ValueError("Неизвестный алгоритм трекинга.")
+
+
 def _check_cancel(cancel):
     if cancel is not None and cancel():
         raise TrackingCancelled()
@@ -77,9 +91,9 @@ def train_tracking(sequences: list[TrackingSequence], *, max_gap=15, epochs=100,
     return model, trainer.sample_counts
 
 
-def evaluate_tracking(model: TrackingModel, sequences: list[TrackingSequence], *, detector_path="",
-                      class_map=None, cancel=None, progress=None) -> TrackingEvaluation:
-    """Measure IDF1/MOTA with annotated boxes or with detections from a YOLO model."""
+def evaluate_tracking(model: TrackingModel | None, sequences: list[TrackingSequence], *, detector_path="",
+                      class_map=None, cancel=None, progress=None, tracker_engine="mlide") -> TrackingEvaluation:
+    """Measure IDF1/MOTA with annotated boxes or with detections from a model."""
     _check_cancel(cancel)
     class_map = class_map if detector_path else None
     dataset_classes = set(class_map.values()) if class_map else set()
@@ -93,16 +107,17 @@ def evaluate_tracking(model: TrackingModel, sequences: list[TrackingSequence], *
     done = 0
     scores = []
     for sequence in sequences:
-        tracker = OnlineTracker(model)
+        tracker = create_tracker(tracker_engine, model)
+        confidence = getattr(tracker, "low_threshold", 0.35)
         scorer = TrackingScorer()
         for frame in sequence.frames:
             _check_cancel(cancel)
             image = imgio.imread(frame.image)
             labels = [label for label in frame.labels if not dataset_classes or label.cls in dataset_classes]
             if detector is None:
-                detections = labels
+                detections = [Detection(label.cls, 1.0, label.box) for label in labels]
             else:
-                predictions = predict_tracking_boxes(detector, image, 0.35, 0.45)
+                predictions = predict_tracking_boxes(detector, image, confidence, 0.45)
                 detections = [Detection(class_map[pred.cls], pred.conf, pred.box)
                               for pred in predictions if pred.cls in class_map] if class_map else predictions
             ids = tracker.update(image, detections, frame.number)
@@ -112,4 +127,4 @@ def evaluate_tracking(model: TrackingModel, sequences: list[TrackingSequence], *
                 progress(sequence.name, done, total)
         scores.append((sequence.name, scorer.result()))
     _check_cancel(cancel)
-    return TrackingEvaluation("detector" if detector is not None else "annotations", tuple(scores))
+    return TrackingEvaluation("detector" if detector is not None else "annotations", tuple(scores), tracker_engine)

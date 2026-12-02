@@ -28,9 +28,14 @@ jobs:
           python tests/test_annimport_core.py
           python tests/test_formats.py
           python tests/test_startup.py
+          python tests/test_bytetrack.py
+          python tests/test_tracking_live.py
+          python tests/test_tracking_engines_live.py
           python tests/test_tracking_workflow.py
           python tests/test_dataset_eval.py
           python tests/test_semantic.py
+          python tests/test_updates_download.py
+          python tests/test_updates_cuda.py
       - name: Build exe
         shell: cmd
         run: |
@@ -63,10 +68,75 @@ jobs:
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
           & $iscc installer\ML-IDE.iss
+      - name: Smoke test installed and portable upgrades
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $setup = "dist/ML-IDE-$version-setup.exe"
+          $expected = (Get-FileHash -LiteralPath 'dist/ML IDE/ML IDE.exe').Hash
+          foreach ($mode in @('installed', 'portable')) {
+            $target = Join-Path $env:RUNNER_TEMP "upgrade smoke $mode"
+            $null = New-Item -ItemType Directory -Path (Join-Path $target 'data') -Force
+            $app = Join-Path $target 'ML IDE.exe'
+            Set-Content -LiteralPath $app -Value 'previous executable'
+            Set-Content -LiteralPath (Join-Path $target 'data/sentinel.txt') -Value 'previous settings'
+            $setupArgs = @('/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/SP-', '/LANG=english', '/NORESTART', '/MLIDE_UPDATE=1', '/MLIDE_RESTART=0', "/DIR=`"$target`"")
+            if ($mode -eq 'portable') {
+              Set-Content -LiteralPath (Join-Path $target 'portable.flag') -Value 'keep this marker'
+              $setupArgs += '/MLIDE_PORTABLE_UPDATE=1'
+            }
+            $log = Join-Path $target 'setup.log'
+            $setupArgs += "/LOG=`"$log`""
+            $proc = Start-Process -FilePath $setup -ArgumentList $setupArgs -PassThru -Wait -WindowStyle Hidden
+            if ($proc.ExitCode -ne 0) {
+              if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 30 }
+              throw "Could not update $mode app ($($proc.ExitCode))"
+            }
+            if ((Get-FileHash -LiteralPath $app).Hash -ne $expected) { throw "Wrong executable after $mode update" }
+            if ((Get-Content -LiteralPath (Join-Path $target 'data/sentinel.txt')) -ne 'previous settings') { throw "Missing settings after $mode update" }
+            if ($mode -eq 'portable' -and ((Get-Content -LiteralPath (Join-Path $target 'portable.flag')) -ne 'keep this marker' -or
+                (Test-Path -LiteralPath (Join-Path $target 'unins000.exe')))) { throw 'Portable update changed the installation mode' }
+          }
+      - name: Create update metadata
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.TrimStart('v')
+          $repo = "https://github.com/$env:GITHUB_REPOSITORY"
+          $files = Get-Item -LiteralPath @("dist/ML-IDE-$version-setup.exe", "ML-IDE-$version-portable.zip")
+          $assets = @($files | ForEach-Object {
+            @{
+              name = $_.Name
+              browser_download_url = "$repo/releases/download/$tag/$($_.Name)"
+              size = $_.Length
+              digest = "sha256:$((Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant())"
+              state = 'uploaded'
+            }
+          })
+          $changelog = Get-Content -Raw -Encoding utf8 CHANGELOG.md
+          $section = [regex]::Match($changelog, "(?ms)^## $([regex]::Escape($version))\r?\n(.*?)(?=^## |\z)")
+          if (-not $section.Success) { throw "Missing changelog for $tag" }
+          $notes = $section.Groups[1].Value.Trim()
+          $history = @([regex]::Matches($changelog, '(?ms)^## ([0-9]+(?:\.[0-9]+){1,3})\r?\n(.*?)(?=^## |\z)') |
+            Select-Object -First 10 | ForEach-Object {
+              @{tag = "v$($_.Groups[1].Value)"; body = $_.Groups[2].Value.Trim()}
+            })
+          Set-Content -Encoding utf8 'release-notes.md' -Value $notes
+          @{
+            tag_name = $tag
+            name = "ML IDE $version"
+            html_url = "$repo/releases/tag/$tag"
+            body = $notes
+            history = $history
+            assets = $assets
+          } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 'update.json'
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2
         with:
           files: |
             ML-IDE-*-portable.zip
             dist/ML-IDE-*-setup.exe
+            update.json
+          name: ML IDE ${{ github.ref_name }}
+          body_path: release-notes.md
           fail_on_unmatched_files: true
           generate_release_notes: true

@@ -33,9 +33,11 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           python tests/test_tracking.py
+          python tests/test_bytetrack.py
           python tests/test_tracking_data.py
           python tests/test_tracking_metrics.py
           python tests/test_tracking_live.py
+          python tests/test_tracking_engines_live.py
           python tests/test_tracking_workflow.py
       - name: Annotated project evaluation
         env:
@@ -55,6 +57,14 @@ jobs:
           PYTHONIOENCODING: utf-8
           QT_QPA_PLATFORM: offscreen
         run: python tests/test_portable.py
+      - name: Check, download and apply update UI
+        env:
+          PYTHONIOENCODING: utf-8
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tests/test_updates_download.py
+          python tests/test_updates_cuda.py
       - name: Window management test
         env:
           PYTHONIOENCODING: utf-8

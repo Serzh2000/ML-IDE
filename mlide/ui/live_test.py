@@ -21,13 +21,13 @@ import yaml
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-                               QPushButton, QSizePolicy, QSpinBox, QTextBrowser, QVBoxLayout)
+                               QPushButton, QSizePolicy, QSpinBox, QTextBrowser, QVBoxLayout, QWidget)
 
 from .. import autolabel, imgio, video
 from ..i18n import T
 from ..model import PALETTE
-from ..tracking import OnlineTracker, TrackingModel
-from ..tracking_workflow import check_tracking_detector, predict_tracking_boxes
+from ..tracking import TrackingModel
+from ..tracking_workflow import check_tracking_detector, create_tracker, predict_tracking_boxes
 from .dialogs import add_tips, hex_to_bgr
 from . import icons, style
 from .learn import cards_html
@@ -194,10 +194,11 @@ class _Runner(QThread):
     dets = Signal(list)                       # для фото: [(имя класса, уверенность), ...]
     exported = Signal(str)
 
-    def __init__(self, model_path, src, conf, iou, imgsz, names, tracking_path="", output_path=""):
+    def __init__(self, model_path, src, conf, iou, imgsz, names, tracking_path="", output_path="", *, tracker_engine=None):
         super().__init__()
         self.model_path, self.src, self.conf, self.iou, self.imgsz, self.names = model_path, src, conf, iou, imgsz, names
         self.tracking_path = tracking_path
+        self.tracker_engine = tracker_engine or ("mlide" if tracking_path else "none")
         self.output_path = output_path
         self.expected_frames = self.written_frames = 0
         self._stop = False
@@ -223,13 +224,14 @@ class _Runner(QThread):
         if self.output_path and Path(self.output_path).resolve() == Path(self.src).resolve():
             self.ended.emit("Выберите другой путь для сохранения. Исходное видео нельзя перезаписывать.")
             return
-        tracking_model = None
-        if self.tracking_path:
+        tracker = None
+        if self.tracker_engine != "none":
             if imgio.is_image(self.src):
                 self.ended.emit("Для трекинга выберите видео или камеру.")
                 return
             try:
-                tracking_model = TrackingModel.load(self.tracking_path)
+                tracking_model = TrackingModel.load(self.tracking_path) if self.tracker_engine == "mlide" else None
+                tracker = create_tracker(self.tracker_engine, tracking_model, confidence=self.conf)
             except (OSError, ValueError) as e:
                 self.ended.emit(f"Не удалось загрузить трекер: {e}")
                 return
@@ -244,7 +246,7 @@ class _Runner(QThread):
         if self._stop:
             self.ended.emit("")
             return
-        if tracking_model is not None:
+        if tracker is not None:
             try:
                 check_tracking_detector(model)
             except ValueError as e:
@@ -287,10 +289,10 @@ class _Runner(QThread):
                 directory = st.enter_context(TemporaryDirectory(dir=Path(self.output_path).parent, prefix=".mlide-video-"))
                 exporter = _VideoExport(self.output_path, directory)
                 st.callback(exporter.close)
-            msg = self._loop(cap, model, t_prev, ema, tracking_model, exporter)
+            msg = self._loop(cap, model, t_prev, ema, tracker, exporter)
         self.ended.emit(msg or "")
 
-    def _loop(self, cap, model, t_prev, ema, tracking_model=None, exporter=None):
+    def _loop(self, cap, model, t_prev, ema, tracker=None, exporter=None):
         is_cam = str(self.src).isdigit()
         fps_src = 0.0
         if not is_cam:
@@ -309,7 +311,7 @@ class _Runner(QThread):
             period = 0.0
         cam_fails = 0
         frame_index = 0
-        tracker = OnlineTracker(tracking_model) if tracking_model is not None else None
+        tracking_confidence = getattr(tracker, "low_threshold", self.conf)
         semantic = getattr(model, "task", None) == "semantic"
         trails = {}
         while not self._stop and not self.isInterruptionRequested():
@@ -351,8 +353,13 @@ class _Runner(QThread):
             elif tracker is None:
                 dets = model.predict(img, self.conf, self.iou)
             else:
-                dets = predict_tracking_boxes(model, img, self.conf, self.iou)
-                track_ids = tracker.update(img, dets, frame_number=frame_index)
+                predictions = predict_tracking_boxes(model, img, tracking_confidence, self.iou)
+                ids = tracker.update(img, predictions, frame_number=frame_index)
+                dets, track_ids = [], []
+                for detection, track_id in zip(predictions, ids):
+                    if track_id is not None:
+                        dets.append(detection)
+                        track_ids.append(track_id)
             ms = (time.perf_counter() - t0) * 1000
             if track_ids is not None:
                 trails = {tid: trail for tid, trail in trails.items() if frame_index - trail[-1][0] < _TRAIL_FRAMES}
@@ -435,7 +442,7 @@ class _Bench(QThread):
 
 
 class LiveTestDialog(QDialog):
-    def __init__(self, project, parent=None, *, tracking_path="", detector_path=""):
+    def __init__(self, project, parent=None, *, tracking_path="", detector_path="", tracker_engine=None):
         super().__init__(parent)
         self.setWindowTitle("Проверка модели на видео и камере")
         self.resize(1000, 780)
@@ -457,18 +464,27 @@ class LiveTestDialog(QDialog):
         row.addWidget(b)
         lay.addLayout(row)
         row = QHBoxLayout()
-        self.track_model = QLineEdit(str(tracking_path))
-        self.track_model.setPlaceholderText("Модель трекинга .json (необязательно)")
+        self.tracker_engine = QComboBox()
+        self.tracker_engine.addItem("Без трекера", "none")
+        self.tracker_engine.addItem("ML IDE", "mlide")
+        self.tracker_engine.addItem("ByteTrack", "bytetrack")
+        track_label = QLabel("Трекер:")
+        track_label.setBuddy(self.tracker_engine)
+        row.addWidget(track_label)
+        row.addWidget(self.tracker_engine)
+        self._tracker_file = QWidget()
+        file_row = QHBoxLayout(self._tracker_file)
+        file_row.setContentsMargins(0, 0, 0, 0)
+        self.track_model = QLineEdit()
+        self.track_model.setPlaceholderText("Файл трекера .json")
         self.track_model.setClearButtonEnabled(True)
         self.track_model.setAccessibleName(T("Модель трекинга"))
-        track_label = QLabel("Трекер:")
-        track_label.setBuddy(self.track_model)
         browse_tracker = QPushButton("Обзор…")
         browse_tracker.setAccessibleName(T("Выбрать модель трекинга"))
         browse_tracker.clicked.connect(self._browse_tracker)
-        row.addWidget(track_label)
-        row.addWidget(self.track_model, 1)
-        row.addWidget(browse_tracker)
+        file_row.addWidget(self.track_model, 1)
+        file_row.addWidget(browse_tracker)
+        row.addWidget(self._tracker_file, 1)
         lay.addLayout(row)
         row = QHBoxLayout()
         self.src = QComboBox()
@@ -543,10 +559,27 @@ class LiveTestDialog(QDialog):
         lay.addWidget(self.result)
         add_tips(self, {
             self.model: "Модель для проверки: .onnx (работает без torch) или .pt. Для .pt берётся готовый .onnx рядом, а если его нет - файл конвертируется (нужен Python с ultralytics, его ставит окно «Обучение»).",
+            self.tracker_engine: "Для ML IDE нужен обученный файл .json. ByteTrack использует рамки и оценки детектора.",
             self.track_model: "Обученный трекер связывает находки между кадрами видео или камеры и показывает ID и траектории.",
             self.conf: "Показывать только находки с уверенностью не ниже этого значения.",
             self.imgsz: "Размер входа модели (как при обучении/экспорте). Меньше - быстрее, но мелкие объекты хуже видны.",
         })
+        self.tracker_engine.currentIndexChanged.connect(self._tracker_changed)
+        self.set_tracker(tracker_engine or ("mlide" if tracking_path else "none"), tracking_path)
+
+    def set_tracker(self, engine, path=""):
+        index = self.tracker_engine.findData(engine)
+        if index < 0:
+            raise ValueError("Неизвестный алгоритм трекинга.")
+        self.tracker_engine.setCurrentIndex(index)
+        self.track_model.setText(str(path))
+        self._tracker_changed()
+
+    def _tracker_changed(self):
+        engine = self.tracker_engine.currentData()
+        self._tracker_file.setVisible(engine == "mlide")
+        self.conf.setToolTip(T("ByteTrack использует этот порог для уверенных рамок и может продолжать треки по слабым рамкам.")
+                               if engine == "bytetrack" else T("Показывать только находки с уверенностью не ниже этого значения."))
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -596,7 +629,7 @@ class LiveTestDialog(QDialog):
         p, _ = QFileDialog.getOpenFileName(self, "Фото", "", "Изображения (*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff);;Все файлы (*)")
         if p:
             self._add_source(f"Фото: {Path(p).name}", p)
-            if self.model.text().strip() and not (self.track_model.text().strip() or self.output.text().strip()):
+            if self.model.text().strip() and self.tracker_engine.currentData() == "none" and not self.output.text().strip():
                 self._start()                               # фото проверяем сразу
 
     def _add_source(self, label, value):
@@ -625,7 +658,7 @@ class LiveTestDialog(QDialog):
 
     def _check(self):
         m = self.model.text().strip()
-        if not Path(m).exists():
+        if not m or not Path(m).is_file():
             QMessageBox.warning(self, "Проверка модели", "Укажите файл модели (.onnx или .pt).")
             return None
         return m
@@ -639,11 +672,12 @@ class LiveTestDialog(QDialog):
         if not src:
             QMessageBox.information(self, "Проверка модели", "Выберите камеру, видео или фото.")
             return
-        tracking_path = self.track_model.text().strip()
-        if tracking_path and imgio.is_image(src):
+        tracker_engine = self.tracker_engine.currentData()
+        tracking_path = self.track_model.text().strip() if tracker_engine == "mlide" else ""
+        if tracker_engine != "none" and imgio.is_image(src):
             QMessageBox.information(self, "Проверка модели", "Для трекинга выберите видео или камеру.")
             return
-        if tracking_path and not Path(tracking_path).is_file():
+        if tracker_engine == "mlide" and not Path(tracking_path).is_file():
             QMessageBox.warning(self, "Проверка модели", "Укажите файл обученного трекера (.json).")
             return
         output_path = self.output.text().strip()
@@ -671,7 +705,7 @@ class LiveTestDialog(QDialog):
         self._pending = False
         self.result.clear()
         r = _keep(_Runner(m, src, self.conf.value(), 0.45, self.imgsz.value(), class_names_for(m, self.project),
-                          tracking_path, output_path))
+                         tracking_path, output_path, tracker_engine=tracker_engine))
         self.runner = r
         r.frame.connect(self._frame)
         r.dets.connect(self._photo_dets)
@@ -680,12 +714,16 @@ class LiveTestDialog(QDialog):
         r.finished.connect(self._runner_finished)
         r.start()
         self.start.setEnabled(False)
+        self.tracker_engine.setEnabled(False)
+        self._tracker_file.setEnabled(False)
         self.stop.setEnabled(True)
         self.stats.setText("запуск…")
 
     def _runner_finished(self):
         self.runner = None
         self.start.setEnabled(True)
+        self.tracker_engine.setEnabled(True)
+        self._tracker_file.setEnabled(True)
         self.stop.setEnabled(False)
         if self._pending and self.isVisible():
             self._start()
@@ -696,7 +734,7 @@ class LiveTestDialog(QDialog):
             return
         self._last = img
         self.view.setPixmap(QPixmap.fromImage(img).scaled(self.view.size(), Qt.KeepAspectRatio, Qt.FastTransformation))
-        label = "модель" if self.runner is None or not self.runner.tracking_path else "модель и трекер"
+        label = "модель" if self.runner is None or self.runner.tracker_engine == "none" else "модель и трекер"
         status = f"{label}: {ms:.0f} мс" + (f"/кадр · показ: {fps:.1f} кадр/с" if fps else "")
         if self.runner is not None:
             if self.runner.output_path:
